@@ -7,7 +7,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v6-writable-cookies-2026-12-10";
+const BUILD = "v7-native-diag-2026-12-10";
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.CONVERT_SECRET || "";
 let COOKIES_FILE = process.env.COOKIES_FILE || "";
@@ -200,18 +200,15 @@ async function readInfo(dir) {
 }
 
 function ytdlpArgs(fmt, dir, target, client) {
-  // Force an AAC (m4a) source for m4a output so yt-dlp only remuxes instead of
-  // re-encoding. Render's free plan has 0.1 CPU, so a real transcode of a
-  // several-minute song would exceed the Worker's timeout.
-  const selector = fmt.ext === "m4a" ? "bestaudio[ext=m4a]/bestaudio" : "bestaudio/best";
+  // Render's free plan has 0.1 CPU, so a real transcode of a several-minute
+  // song would exceed the Worker's 45s timeout. For m4a we therefore download
+  // the native audio stream and send it as-is (no ffmpeg at all). Other
+  // formats are only produced for explicit user conversions.
+  const native = fmt.ext === "m4a";
+  const selector = native ? "ba[ext=m4a]/ba/b" : "bestaudio/best";
   const args = [
     "-f",
     selector,
-    "-x",
-    "--audio-format",
-    fmt.ytdlp,
-    "--audio-quality",
-    "0",
     "--no-playlist",
     "--no-warnings",
     "--write-info-json",
@@ -222,10 +219,47 @@ function ytdlpArgs(fmt, dir, target, client) {
     "-o",
     path.join(dir, "out.%(ext)s")
   ];
+  if (!native) {
+    args.push("-x", "--audio-format", fmt.ytdlp, "--audio-quality", "0");
+  }
   if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
   if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
   args.push(target);
   return args;
+}
+
+function mimeForExt(ext) {
+  switch (String(ext).toLowerCase()) {
+    case "m4a":
+    case "mp4":
+      return "audio/mp4";
+    case "webm":
+      return "audio/webm";
+    case "opus":
+    case "ogg":
+    case "oga":
+      return "audio/ogg";
+    case "mp3":
+      return "audio/mpeg";
+    case "wav":
+      return "audio/wav";
+    case "aac":
+      return "audio/aac";
+    case "mka":
+      return "audio/x-matroska";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+async function findAnyAudio(dir) {
+  const files = await readdir(dir);
+  const hit = files.find(f => {
+    if (!f.startsWith("out.")) return false;
+    if (/\.(info\.json|part|ytdl|temp|json)$/i.test(f)) return false;
+    return /\.(m4a|mp4|webm|opus|ogg|oga|mp3|wav|aac|mka)$/i.test(f);
+  });
+  return hit ? path.join(dir, hit) : null;
 }
 
 // YouTube blocks datacenter IPs with "Sign in to confirm you're not a bot".
@@ -247,8 +281,10 @@ const YT_CLIENTS = [
 async function downloadYouTube(fmt, baseDir, target) {
   const started = Date.now();
   const budgetMs = 38000;
+  const native = fmt.ext === "m4a";
   let lastErr = null;
   let sawBotCheck = false;
+  const failures = [];
 
   // With cookies, the normal web client is the most reliable, so try it first.
   // Without cookies, start with the client that most often slips past the check.
@@ -265,17 +301,23 @@ async function downloadYouTube(fmt, baseDir, target) {
 
     try {
       await run("yt-dlp", ytdlpArgs(fmt, dir, target, client), Math.min(STEP_TIMEOUT_MS, remaining));
-      const out = await findOutput(dir, fmt.ext);
-      if (out) return { output: out, dir, client: client || "default" };
+      const out = native ? await findAnyAudio(dir) : await findOutput(dir, fmt.ext);
+      if (out) {
+        return { output: out, dir, client: client || "default", ext: path.extname(out).slice(1) };
+      }
+      failures.push(`${client || "default"}: no file`);
     } catch (err) {
       lastErr = err;
-      if (/confirm you.{0,3}re not a bot|sign in to confirm/i.test(String(err?.message || ""))) {
+      const msg = String(err?.message || "").replace(/^yt-dlp exited with 1:\s*/i, "").replace(/\s+/g, " ").slice(0, 90);
+      failures.push(`${client || "default"}: ${msg}`);
+      if (/confirm you.{0,3}re not a bot|sign in to confirm/i.test(msg)) {
         sawBotCheck = true;
       }
     }
   }
 
   const message = String(lastErr?.message || "");
+  const detail = failures.slice(0, 4).join(" | ");
   if (sawBotCheck || /not a bot|sign in to confirm/i.test(message)) {
     throw Object.assign(
       new Error(
@@ -286,7 +328,10 @@ async function downloadYouTube(fmt, baseDir, target) {
       { status: 502 }
     );
   }
-  throw lastErr || new Error("YouTube download failed");
+  throw Object.assign(
+    new Error(`YouTube download failed. ${detail}`.slice(0, 500)),
+    { status: 502 }
+  );
 }
 
 async function convert(body) {
@@ -298,6 +343,7 @@ async function convert(body) {
     let output = null;
     let metaDir = dir;
     let usedClient = "";
+    let outExt = fmt.ext;
 
     if (body.source === "query") {
       const query = String(body.query || "").trim();
@@ -313,6 +359,7 @@ async function convert(body) {
       output = result.output;
       metaDir = result.dir;
       usedClient = result.client;
+      outExt = result.ext || fmt.ext;
     } else if (body.source === "url") {
       const url = String(body.url || "").trim();
       if (!url) throw Object.assign(new Error("Missing url"), { status: 400 });
@@ -338,6 +385,7 @@ async function convert(body) {
         output = result.output;
         metaDir = result.dir;
         usedClient = result.client;
+        outExt = result.ext || fmt.ext;
       }
     } else {
       throw Object.assign(new Error("Unknown source"), { status: 400 });
@@ -350,7 +398,7 @@ async function convert(body) {
       throw Object.assign(new Error("Converted file is too large"), { status: 413 });
     }
     const meta = await readInfo(metaDir);
-    return { data, mime: fmt.mime, ...meta, client: usedClient };
+    return { data, mime: mimeForExt(outExt), ext: outExt, ...meta, client: usedClient };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -373,6 +421,47 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && req.url?.startsWith("/diag")) {
+    if (SECRET && req.headers["x-convert-key"] !== SECRET) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+    const u = new URL(req.url, "http://localhost");
+    const target = u.searchParams.get("url") || "https://www.youtube.com/watch?v=Ax4IuZjL2F8";
+    const started = Date.now();
+    const results = [];
+    for (const client of ["", ...YT_CLIENTS]) {
+      if (Date.now() - started > 75000) {
+        results.push({ client: client || "default", ok: false, err: "skipped (time budget)" });
+        continue;
+      }
+      const args = [
+        "-f",
+        "ba[ext=m4a]/ba/b",
+        "--skip-download",
+        "--no-warnings",
+        "--no-playlist",
+        "--print",
+        "%(format_id)s|%(ext)s|%(abr)s",
+        target
+      ];
+      if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
+      if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
+      try {
+        const out = await runCapture("yt-dlp", args, 9000);
+        results.push({ client: client || "default", ok: true, format: String(out).trim().slice(0, 60) });
+      } catch (err) {
+        const msg = String(err?.message || "")
+          .replace(/^yt-dlp exited with 1:\s*/i, "")
+          .replace(/\s+/g, " ")
+          .slice(0, 110);
+        results.push({ client: client || "default", ok: false, err: msg });
+      }
+    }
+    sendJson(res, 200, { build: BUILD, cookiesMode: COOKIES_MODE, target, results });
+    return;
+  }
+
   if (req.method !== "POST" || !req.url?.startsWith("/convert")) {
     sendJson(res, 404, { error: "Not found" });
     return;
@@ -391,7 +480,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const body = JSON.parse(raw || "{}");
-    const { data, mime, title, artist, duration, client } = await convert(body);
+    const { data, mime, ext, title, artist, duration, client } = await convert(body);
 
     res.writeHead(200, {
       "Content-Type": mime,
@@ -400,6 +489,7 @@ const server = http.createServer(async (req, res) => {
       "X-Title": encodeURIComponent(title || ""),
       "X-Artist": encodeURIComponent(artist || ""),
       "X-Duration": String(duration || 0),
+      "X-Ext": encodeURIComponent(ext || ""),
       "X-YT-Client": encodeURIComponent(client || "")
     });
     res.end(data);
