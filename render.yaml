@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: melka-converter
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: CONVERT_SECRET
+        sync: false
+      - key: CONVERT_TIMEOUT_MS
+        value: "20000"
