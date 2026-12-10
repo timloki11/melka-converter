@@ -7,11 +7,12 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v5-android-music-2026-12-10";
+const BUILD = "v6-writable-cookies-2026-12-10";
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.CONVERT_SECRET || "";
 let COOKIES_FILE = process.env.COOKIES_FILE || "";
 const COOKIES_B64 = process.env.COOKIES_B64 || "";
+let COOKIES_MODE = COOKIES_FILE ? "file" : COOKIES_B64 ? "b64" : "none";
 const MAX_BYTES = Number(process.env.MAX_BYTES || 60 * 1024 * 1024);
 const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 30000);
 
@@ -366,6 +367,7 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       build: BUILD,
       cookies: Boolean(COOKIES_FILE),
+      cookiesMode: COOKIES_MODE,
       clients: YT_CLIENTS
     });
     return;
@@ -408,20 +410,29 @@ const server = http.createServer(async (req, res) => {
 });
 
 async function initCookies() {
-  if (COOKIES_FILE || !COOKIES_B64) return;
+  if (!COOKIES_FILE && !COOKIES_B64) return;
   try {
-    const raw = COOKIES_B64.trim();
-    const text = raw.startsWith("# Netscape") || raw.includes("\tyoutube.com\t")
-      ? raw
-      : Buffer.from(raw, "base64").toString("utf8");
-    if (!text.includes("youtube.com")) {
-      console.warn("COOKIES_B64 set but does not look like a YouTube cookies.txt");
+    let text = "";
+    if (COOKIES_FILE) {
+      text = await readFile(COOKIES_FILE, "utf8").catch(() => "");
+    }
+    if (!text && COOKIES_B64) {
+      const raw = COOKIES_B64.trim();
+      text = raw.startsWith("# Netscape") || raw.includes("\tyoutube.com\t")
+        ? raw
+        : Buffer.from(raw, "base64").toString("utf8");
+    }
+    if (!text || !text.includes("youtube.com")) {
+      console.warn("Cookies were configured but do not look like a YouTube cookies.txt");
       return;
     }
-    const file = path.join(tmpdir(), "yt-cookies.txt");
+    // Render mount secret files read-only, and yt-dlp writes the cookie jar
+    // back when it closes. Keep a writable copy instead of using the mount.
+    const file = path.join(tmpdir(), `yt-cookies-${process.pid}.txt`);
     await writeFile(file, text, { mode: 0o600 });
     COOKIES_FILE = file;
-    console.log("Cookies loaded from COOKIES_B64");
+    COOKIES_MODE = "writable-copy";
+    console.log("Cookies ready (writable copy)");
   } catch (err) {
     console.error("Failed to prepare cookies:", err.message || String(err));
   }
