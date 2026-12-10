@@ -7,7 +7,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v7-native-diag-2026-12-10";
+const BUILD = "v8-clients-cookiecheck-2026-12-10";
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.CONVERT_SECRET || "";
 let COOKIES_FILE = process.env.COOKIES_FILE || "";
@@ -266,6 +266,8 @@ async function findAnyAudio(dir) {
 // Different player clients are blocked at different times, so try several.
 // `android_music` is the YouTube Music app client and is the least bot-checked.
 const YT_CLIENTS = [
+  "web_music",
+  "web_creator",
   "android_music",
   "android_vr",
   "tv_embedded",
@@ -274,6 +276,7 @@ const YT_CLIENTS = [
   "web_embedded",
   "tv_simply",
   "web_safari",
+  "android",
   "tv",
   "web"
 ];
@@ -404,6 +407,22 @@ async function convert(body) {
   }
 }
 
+async function cookieNames() {
+  if (!COOKIES_FILE) return [];
+  try {
+    const text = await readFile(COOKIES_FILE, "utf8");
+    const names = [];
+    for (const line of text.split(/\r?\n/)) {
+      if (!line || (line.startsWith("#") && !line.startsWith("#HttpOnly_"))) continue;
+      const parts = line.split("\t");
+      if (parts.length >= 6) names.push(parts[5]);
+    }
+    return [...new Set(names)].slice(0, 40);
+  } catch {
+    return [];
+  }
+}
+
 function sendJson(res, status, payload) {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   res.end(JSON.stringify(payload));
@@ -458,7 +477,13 @@ const server = http.createServer(async (req, res) => {
         results.push({ client: client || "default", ok: false, err: msg });
       }
     }
-    sendJson(res, 200, { build: BUILD, cookiesMode: COOKIES_MODE, target, results });
+    sendJson(res, 200, {
+      build: BUILD,
+      cookiesMode: COOKIES_MODE,
+      cookieNames: await cookieNames(),
+      target,
+      results
+    });
     return;
   }
 
