@@ -7,7 +7,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v4-cookies-clients-2026-12-10";
+const BUILD = "v5-android-music-2026-12-10";
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.CONVERT_SECRET || "";
 let COOKIES_FILE = process.env.COOKIES_FILE || "";
@@ -229,14 +229,31 @@ function ytdlpArgs(fmt, dir, target, client) {
 
 // YouTube blocks datacenter IPs with "Sign in to confirm you're not a bot".
 // Different player clients are blocked at different times, so try several.
-const YT_CLIENTS = ["android_vr", "tv_embedded", "web_embedded", "ios", "mweb", "tv", "web_safari"];
+// `android_music` is the YouTube Music app client and is the least bot-checked.
+const YT_CLIENTS = [
+  "android_music",
+  "android_vr",
+  "tv_embedded",
+  "ios",
+  "mweb",
+  "web_embedded",
+  "tv_simply",
+  "web_safari",
+  "tv",
+  "web"
+];
 
 async function downloadYouTube(fmt, baseDir, target) {
   const started = Date.now();
   const budgetMs = 38000;
   let lastErr = null;
+  let sawBotCheck = false;
 
-  const attempts = [...YT_CLIENTS, ""];
+  // With cookies, the normal web client is the most reliable, so try it first.
+  // Without cookies, start with the client that most often slips past the check.
+  const base = COOKIES_FILE ? ["", ...YT_CLIENTS] : [...YT_CLIENTS, ""];
+  const attempts = [...new Set(base)];
+
   for (let i = 0; i < attempts.length; i++) {
     const remaining = budgetMs - (Date.now() - started);
     if (remaining < 5000) break;
@@ -251,13 +268,20 @@ async function downloadYouTube(fmt, baseDir, target) {
       if (out) return { output: out, dir, client: client || "default" };
     } catch (err) {
       lastErr = err;
+      if (/confirm you.{0,3}re not a bot|sign in to confirm/i.test(String(err?.message || ""))) {
+        sawBotCheck = true;
+      }
     }
   }
 
   const message = String(lastErr?.message || "");
-  if (/confirm you.{0,3}re not a bot|not a bot|sign in to confirm/i.test(message)) {
+  if (sawBotCheck || /not a bot|sign in to confirm/i.test(message)) {
     throw Object.assign(
-      new Error("YouTube blocked the converter (bot check). Add cookies to the converter or try again later."),
+      new Error(
+        COOKIES_FILE
+          ? "YouTube rejected the saved cookies (expired?). Export fresh cookies and update COOKIES_B64 / cookies.txt."
+          : "YouTube requires a signed-in session from this server. Add COOKIES_B64 (or a cookies.txt secret file) in Render — see converter/README.md."
+      ),
       { status: 502 }
     );
   }
