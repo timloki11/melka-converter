@@ -1,17 +1,19 @@
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
+const BUILD = "v4-cookies-clients-2026-12-10";
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.CONVERT_SECRET || "";
-const COOKIES_FILE = process.env.COOKIES_FILE || "";
+let COOKIES_FILE = process.env.COOKIES_FILE || "";
+const COOKIES_B64 = process.env.COOKIES_B64 || "";
 const MAX_BYTES = Number(process.env.MAX_BYTES || 60 * 1024 * 1024);
-const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 20000);
+const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 30000);
 
 const FORMATS = {
   mp3: {
@@ -135,7 +137,7 @@ async function pickYouTubeTarget(query, wantTitle, wantArtist) {
   const args = ["--flat-playlist", "--dump-json", "--skip-download", "--no-warnings", "--no-playlist", `ytsearch6:${query}`];
   if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
 
-  const out = await runCapture("yt-dlp", args, Math.min(STEP_TIMEOUT_MS, 12000));
+  const out = await runCapture("yt-dlp", args, Math.min(STEP_TIMEOUT_MS, 8000));
   const entries = String(out)
     .split(/\r?\n/)
     .map(line => line.trim())
@@ -196,10 +198,14 @@ async function readInfo(dir) {
   }
 }
 
-function ytdlpArgs(fmt, dir, target) {
+function ytdlpArgs(fmt, dir, target, client) {
+  // Force an AAC (m4a) source for m4a output so yt-dlp only remuxes instead of
+  // re-encoding. Render's free plan has 0.1 CPU, so a real transcode of a
+  // several-minute song would exceed the Worker's timeout.
+  const selector = fmt.ext === "m4a" ? "bestaudio[ext=m4a]/bestaudio" : "bestaudio/best";
   const args = [
     "-f",
-    "bestaudio/best",
+    selector,
     "-x",
     "--audio-format",
     fmt.ytdlp,
@@ -216,8 +222,46 @@ function ytdlpArgs(fmt, dir, target) {
     path.join(dir, "out.%(ext)s")
   ];
   if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
+  if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
   args.push(target);
   return args;
+}
+
+// YouTube blocks datacenter IPs with "Sign in to confirm you're not a bot".
+// Different player clients are blocked at different times, so try several.
+const YT_CLIENTS = ["android_vr", "tv_embedded", "web_embedded", "ios", "mweb", "tv", "web_safari"];
+
+async function downloadYouTube(fmt, baseDir, target) {
+  const started = Date.now();
+  const budgetMs = 38000;
+  let lastErr = null;
+
+  const attempts = [...YT_CLIENTS, ""];
+  for (let i = 0; i < attempts.length; i++) {
+    const remaining = budgetMs - (Date.now() - started);
+    if (remaining < 5000) break;
+
+    const client = attempts[i];
+    const dir = path.join(baseDir, `yt-${i}-${client || "default"}`);
+    await mkdir(dir, { recursive: true });
+
+    try {
+      await run("yt-dlp", ytdlpArgs(fmt, dir, target, client), Math.min(STEP_TIMEOUT_MS, remaining));
+      const out = await findOutput(dir, fmt.ext);
+      if (out) return { output: out, dir, client: client || "default" };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  const message = String(lastErr?.message || "");
+  if (/confirm you.{0,3}re not a bot|not a bot|sign in to confirm/i.test(message)) {
+    throw Object.assign(
+      new Error("YouTube blocked the converter (bot check). Add cookies to the converter or try again later."),
+      { status: 502 }
+    );
+  }
+  throw lastErr || new Error("YouTube download failed");
 }
 
 async function convert(body) {
@@ -227,6 +271,8 @@ async function convert(body) {
   const dir = await mkdtemp(path.join(tmpdir(), "melka-convert-"));
   try {
     let output = null;
+    let metaDir = dir;
+    let usedClient = "";
 
     if (body.source === "query") {
       const query = String(body.query || "").trim();
@@ -238,8 +284,10 @@ async function convert(body) {
         const picked = await pickYouTubeTarget(query, wantTitle, wantArtist).catch(() => null);
         if (picked) target = picked;
       }
-      await run("yt-dlp", ytdlpArgs(fmt, dir, target), STEP_TIMEOUT_MS);
-      output = await findOutput(dir, fmt.ext);
+      const result = await downloadYouTube(fmt, dir, target);
+      output = result.output;
+      metaDir = result.dir;
+      usedClient = result.client;
     } else if (body.source === "url") {
       const url = String(body.url || "").trim();
       if (!url) throw Object.assign(new Error("Missing url"), { status: 400 });
@@ -261,8 +309,10 @@ async function convert(body) {
         output = path.join(dir, `out.${fmt.ext}`);
         await run("ffmpeg", ["-y", "-i", input, ...fmt.ffmpeg, output], STEP_TIMEOUT_MS);
       } else {
-        await run("yt-dlp", ytdlpArgs(fmt, dir, url), STEP_TIMEOUT_MS);
-        output = await findOutput(dir, fmt.ext);
+        const result = await downloadYouTube(fmt, dir, url);
+        output = result.output;
+        metaDir = result.dir;
+        usedClient = result.client;
       }
     } else {
       throw Object.assign(new Error("Unknown source"), { status: 400 });
@@ -274,8 +324,8 @@ async function convert(body) {
     if (data.length > MAX_BYTES) {
       throw Object.assign(new Error("Converted file is too large"), { status: 413 });
     }
-    const meta = await readInfo(dir);
-    return { data, mime: fmt.mime, ...meta };
+    const meta = await readInfo(metaDir);
+    return { data, mime: fmt.mime, ...meta, client: usedClient };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -288,7 +338,12 @@ function sendJson(res, status, payload) {
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
-    sendJson(res, 200, { ok: true });
+    sendJson(res, 200, {
+      ok: true,
+      build: BUILD,
+      cookies: Boolean(COOKIES_FILE),
+      clients: YT_CLIENTS
+    });
     return;
   }
 
@@ -310,7 +365,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const body = JSON.parse(raw || "{}");
-    const { data, mime, title, artist, duration } = await convert(body);
+    const { data, mime, title, artist, duration, client } = await convert(body);
 
     res.writeHead(200, {
       "Content-Type": mime,
@@ -318,7 +373,8 @@ const server = http.createServer(async (req, res) => {
       "Cache-Control": "no-store",
       "X-Title": encodeURIComponent(title || ""),
       "X-Artist": encodeURIComponent(artist || ""),
-      "X-Duration": String(duration || 0)
+      "X-Duration": String(duration || 0),
+      "X-YT-Client": encodeURIComponent(client || "")
     });
     res.end(data);
   } catch (err) {
@@ -327,6 +383,28 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+async function initCookies() {
+  if (COOKIES_FILE || !COOKIES_B64) return;
+  try {
+    const raw = COOKIES_B64.trim();
+    const text = raw.startsWith("# Netscape") || raw.includes("\tyoutube.com\t")
+      ? raw
+      : Buffer.from(raw, "base64").toString("utf8");
+    if (!text.includes("youtube.com")) {
+      console.warn("COOKIES_B64 set but does not look like a YouTube cookies.txt");
+      return;
+    }
+    const file = path.join(tmpdir(), "yt-cookies.txt");
+    await writeFile(file, text, { mode: 0o600 });
+    COOKIES_FILE = file;
+    console.log("Cookies loaded from COOKIES_B64");
+  } catch (err) {
+    console.error("Failed to prepare cookies:", err.message || String(err));
+  }
+}
+
+await initCookies();
+
 server.listen(PORT, () => {
-  console.log(`Melka converter listening on :${PORT}`);
+  console.log(`Melka converter ${BUILD} listening on :${PORT}`);
 });
