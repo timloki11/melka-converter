@@ -65,6 +65,103 @@ function run(cmd, args, timeoutMs) {
   });
 }
 
+function runCapture(cmd, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`${cmd} timed out`));
+    }, timeoutMs);
+
+    child.stdout.on("data", chunk => {
+      stdout += chunk.toString();
+      if (stdout.length > 4_000_000) stdout = stdout.slice(0, 4_000_000);
+    });
+    child.stderr.on("data", chunk => {
+      stderr += chunk.toString();
+      if (stderr.length > 8000) stderr = stderr.slice(-8000);
+    });
+    child.on("error", err => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", code => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`${cmd} exited with ${code}: ${stderr.slice(-1200)}`));
+    });
+  });
+}
+
+// --- Picking the right YouTube search result (avoids wrong songs/covers) ---
+
+function normalizeText(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+    .replace(/[^a-z0-9\u1200-\u139F\u2D80-\u2DDF\uAB00-\uAB2F]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tokenOverlap(want, candidate) {
+  const wanted = normalizeText(want).split(" ").filter(t => t.length > 1);
+  const have = new Set(normalizeText(candidate).split(" ").filter(Boolean));
+  if (wanted.length === 0) return 0;
+  let hits = 0;
+  for (const token of wanted) if (have.has(token)) hits++;
+  return hits / wanted.length;
+}
+
+function scoreYouTubeCandidate(entry, wantTitle, wantArtist) {
+  const title = String(entry.title || "");
+  const channel = String(entry.channel || entry.uploader || "");
+  const duration = Number(entry.duration || 0) || 0;
+
+  let score = tokenOverlap(wantTitle, title) * 12;
+  if (wantArtist && tokenOverlap(wantArtist, `${title} ${channel}`) >= 0.5) score += 4;
+  if (/- Topic$/i.test(channel)) score += 4; // official label upload
+  if (/official|audio|lyrics|lyric video/i.test(title)) score += 1;
+  if (/cover|karaoke|instrumental|remake|reaction|tutorial|slowed|reverb|nightcore|8d/i.test(`${title} ${channel}`)) score -= 8;
+  if (duration > 0 && duration < 50) score -= 6;
+  if (duration > 900) score -= 4;
+  if (duration >= 90 && duration <= 600) score += 2;
+  return score;
+}
+
+async function pickYouTubeTarget(query, wantTitle, wantArtist) {
+  const args = ["--flat-playlist", "--dump-json", "--skip-download", "--no-warnings", "--no-playlist", `ytsearch6:${query}`];
+  if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
+
+  const out = await runCapture("yt-dlp", args, Math.min(STEP_TIMEOUT_MS, 12000));
+  const entries = String(out)
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .map(line => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+
+  let best = null;
+  for (const entry of entries) {
+    // Never choose a result whose title does not resemble the requested song,
+    // even if the channel/artist matches. Otherwise we send the wrong track.
+    if (wantTitle && tokenOverlap(wantTitle, entry.title) < 0.34) continue;
+    const score = scoreYouTubeCandidate(entry, wantTitle, wantArtist);
+    if (!best || score > best.score) best = { entry, score };
+  }
+
+  if (!best || best.score <= 0 || !best.entry.id) return null;
+  return `https://www.youtube.com/watch?v=${best.entry.id}`;
+}
+
 async function downloadToFile(url, dest, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -111,6 +208,8 @@ function ytdlpArgs(fmt, dir, target) {
     "--no-playlist",
     "--no-warnings",
     "--write-info-json",
+    "--concurrent-fragments",
+    "4",
     "--max-filesize",
     "80M",
     "-o",
@@ -132,7 +231,14 @@ async function convert(body) {
     if (body.source === "query") {
       const query = String(body.query || "").trim();
       if (!query) throw Object.assign(new Error("Missing query"), { status: 400 });
-      await run("yt-dlp", ytdlpArgs(fmt, dir, `ytsearch1:${query}`), STEP_TIMEOUT_MS);
+      const wantTitle = String(body.title || "").trim();
+      const wantArtist = String(body.artist || "").trim();
+      let target = `ytsearch1:${query}`;
+      if (wantTitle) {
+        const picked = await pickYouTubeTarget(query, wantTitle, wantArtist).catch(() => null);
+        if (picked) target = picked;
+      }
+      await run("yt-dlp", ytdlpArgs(fmt, dir, target), STEP_TIMEOUT_MS);
       output = await findOutput(dir, fmt.ext);
     } else if (body.source === "url") {
       const url = String(body.url || "").trim();
