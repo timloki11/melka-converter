@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v13-formats-2026-12-11";
+const BUILD = "v14-sabr-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -21,6 +21,13 @@ const COOKIES_B64 = process.env.COOKIES_B64 || "";
 let COOKIES_MODE = COOKIES_FILE ? "file" : COOKIES_B64 ? "b64" : "none";
 const MAX_BYTES = Number(process.env.MAX_BYTES || 60 * 1024 * 1024);
 const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 30000);
+
+// Signed-in YouTube sessions are increasingly served SABR-only player
+// responses (no progressive/DASH URLs at all, just storyboards). The stock
+// yt-dlp release cannot download that; this build supports it. `formats=duplicate`
+// exposes the SABR streams alongside the regular ones, and the web client is the
+// one that can consume our PO token.
+const SABR_EXTRACTOR_ARGS = "youtube:formats=duplicate;player_client=web;webpage_client=web";
 
 const FORMATS = {
   mp3: {
@@ -230,13 +237,20 @@ async function readInfo(dir) {
   }
 }
 
-function ytdlpArgs(fmt, dir, target, client) {
+function ytdlpArgs(fmt, dir, target, client, options = {}) {
   // Render's free plan has 0.1 CPU, so a real transcode of a several-minute
   // song would exceed the Worker's 45s timeout. For m4a we therefore download
   // the native audio stream and send it as-is (no ffmpeg at all). Other
   // formats are only produced for explicit user conversions.
   const native = fmt.ext === "m4a";
-  const selector = native ? "ba[ext=m4a]/ba/b" : "bestaudio/best";
+  const sabr = Boolean(options.sabr);
+  const selector = native
+    ? sabr
+      ? "ba[protocol=sabr][ext=m4a]/ba[protocol=sabr]/ba[ext=m4a]/ba/b"
+      : "ba[ext=m4a]/ba/b"
+    : sabr
+      ? "bestaudio[protocol=sabr][ext=m4a]/bestaudio[protocol=sabr]/bestaudio/best"
+      : "bestaudio/best";
   const args = [
     "-f",
     selector,
@@ -254,7 +268,8 @@ function ytdlpArgs(fmt, dir, target, client) {
     args.push("-x", "--audio-format", fmt.ytdlp, "--audio-quality", "0");
   }
   if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
-  if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
+  if (sabr) args.push("--extractor-args", SABR_EXTRACTOR_ARGS);
+  else if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
   args.push(target);
   return args;
 }
@@ -324,28 +339,33 @@ async function downloadYouTube(fmt, baseDir, target) {
 
   // With a signed-in jar, `web` (first in YT_CLIENTS) is the client that can
   // consume PO tokens; the implicit default set is only used anonymously.
+  // SABR (when YouTube only offers it) is attempted first, because it is the
+  // only way to get audio from such a session.
+  const attempts = [];
+  if (COOKIES_FILE) attempts.push({ client: "sabr", sabr: true });
   const base = COOKIES_FILE ? [...YT_CLIENTS] : ["", ...YT_CLIENTS];
-  const attempts = [...new Set(base)];
+  for (const client of base) attempts.push({ client, sabr: false });
 
   for (let i = 0; i < attempts.length; i++) {
     const remaining = budgetMs - (Date.now() - started);
     if (remaining < 5000) break;
 
-    const client = attempts[i];
-    const dir = path.join(baseDir, `yt-${i}-${client || "default"}`);
+    const { client, sabr } = attempts[i];
+    const label = sabr ? "sabr" : client || "default";
+    const dir = path.join(baseDir, `yt-${i}-${label}`);
     await mkdir(dir, { recursive: true });
 
     try {
-      await run("yt-dlp", ytdlpArgs(fmt, dir, target, client), Math.min(STEP_TIMEOUT_MS, remaining));
+      await run("yt-dlp", ytdlpArgs(fmt, dir, target, client, { sabr }), Math.min(STEP_TIMEOUT_MS, remaining));
       const out = native ? await findAnyAudio(dir) : await findOutput(dir, fmt.ext);
       if (out) {
-        return { output: out, dir, client: client || "default", ext: path.extname(out).slice(1) };
+        return { output: out, dir, client: label, ext: path.extname(out).slice(1) };
       }
-      failures.push(`${client || "default"}: no file`);
+      failures.push(`${label}: no file`);
     } catch (err) {
       lastErr = err;
       const msg = String(err?.message || "").replace(/^yt-dlp exited with 1:\s*/i, "").replace(/\s+/g, " ").slice(0, 90);
-      failures.push(`${client || "default"}: ${msg}`);
+      failures.push(`${label}: ${msg}`);
       if (/confirm you.{0,3}re not a bot|sign in to confirm/i.test(msg)) {
         sawBotCheck = true;
       }
@@ -520,6 +540,26 @@ async function potPluginInstalled() {
   return POT_PLUGIN;
 }
 
+let SABR_BUILD = null;
+async function sabrInstalled() {
+  if (SABR_BUILD !== null) return SABR_BUILD;
+  try {
+    const out = await runCapture(
+      "python3",
+      [
+        "-c",
+        "import importlib.util as u;print(int(u.find_spec('yt_dlp.downloader.sabr') is not None), int(u.find_spec('protobug') is not None))"
+      ],
+      10000
+    );
+    const [downloader, protobug] = String(out).trim().split(/\s+/);
+    SABR_BUILD = { downloader: downloader === "1", protobug: protobug === "1" };
+  } catch {
+    SABR_BUILD = { downloader: false, protobug: false };
+  }
+  return SABR_BUILD;
+}
+
 function sendJson(res, status, payload) {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   res.end(JSON.stringify(payload));
@@ -528,6 +568,7 @@ function sendJson(res, status, payload) {
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     const pot = await potStatus();
+    const sabr = await sabrInstalled();
     sendJson(res, 200, {
       ok: true,
       build: BUILD,
@@ -537,6 +578,8 @@ const server = http.createServer(async (req, res) => {
       potVersion: pot.version,
       potInstalled: pot.installed,
       potPlugin: await potPluginInstalled(),
+      sabr: sabr.downloader,
+      protobug: sabr.protobug,
       potError: pot.ok ? undefined : pot.error,
       potLog: pot.ok ? undefined : await potLogTail(),
       ytdlp: await ytdlpVersion(),
@@ -556,6 +599,7 @@ const server = http.createServer(async (req, res) => {
     const verbose = u.searchParams.get("verbose") === "1";
     const noCookies = u.searchParams.get("nocookies") === "1";
     const formatsMode = u.searchParams.get("formats") === "1";
+    const sabrMode = u.searchParams.get("sabr") === "1";
     const list = only.length ? only : ["", ...YT_CLIENTS];
     const started = Date.now();
     const results = [];
@@ -575,7 +619,8 @@ const server = http.createServer(async (req, res) => {
         target
       ];
       if (COOKIES_FILE && !noCookies) args.push("--cookies", COOKIES_FILE);
-      if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
+      if (sabrMode) args.push("--extractor-args", SABR_EXTRACTOR_ARGS);
+      else if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
       const t0 = Date.now();
       if (formatsMode) {
         const r = await runCaptureAll(
@@ -586,7 +631,11 @@ const server = http.createServer(async (req, res) => {
             "--no-playlist",
             target,
             ...(COOKIES_FILE && !noCookies ? ["--cookies", COOKIES_FILE] : []),
-            ...(client ? ["--extractor-args", `youtube:player_client=${client}`] : [])
+            ...(sabrMode
+              ? ["--extractor-args", SABR_EXTRACTOR_ARGS]
+              : client
+                ? ["--extractor-args", `youtube:player_client=${client}`]
+                : [])
           ],
           25000
         );
