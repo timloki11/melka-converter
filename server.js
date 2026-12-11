@@ -1,5 +1,6 @@
 import http from "node:http";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createWriteStream } from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,10 +8,12 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v9-po-token-2026-12-10";
+const BUILD = "v10-pot-diagnostics-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
+const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
+const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
 let YTDLP_VERSION = "";
-let POT_CACHE = { at: 0, ok: false, version: "" };
+let POT_CACHE = { at: 0, ok: false, version: "", error: "", installed: false };
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.CONVERT_SECRET || "";
 let COOKIES_FILE = process.env.COOKIES_FILE || "";
@@ -430,18 +433,36 @@ async function cookieNames() {
 
 async function potStatus() {
   if (POT_CACHE.at && Date.now() - POT_CACHE.at < 30000) return POT_CACHE;
+  const installed = existsSync(POT_ENTRY);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 2500);
   try {
     const res = await fetch(`${POT_URL}/ping`, { signal: ctl.signal });
     const body = await res.json();
-    POT_CACHE = { at: Date.now(), ok: Boolean(body && body.version), version: String(body?.version || "") };
-  } catch {
-    POT_CACHE = { at: Date.now(), ok: false, version: "" };
+    const version = String(body?.version || "");
+    POT_CACHE = {
+      at: Date.now(),
+      ok: Boolean(version),
+      version,
+      error: version ? "" : `ping returned no version: ${JSON.stringify(body).slice(0, 80)}`,
+      installed
+    };
+  } catch (e) {
+    const reason = e?.cause?.code || e?.cause?.message || e?.name || e?.message || String(e);
+    POT_CACHE = { at: Date.now(), ok: false, version: "", error: String(reason).slice(0, 120), installed };
   } finally {
     clearTimeout(timer);
   }
   return POT_CACHE;
+}
+
+async function potLogTail() {
+  try {
+    const text = await readFile(POT_LOG, "utf8");
+    return text.trim().split(/\r?\n/).slice(-8).join("\n").slice(-700);
+  } catch {
+    return "";
+  }
 }
 
 async function ytdlpVersion() {
@@ -469,6 +490,9 @@ const server = http.createServer(async (req, res) => {
       cookiesMode: COOKIES_MODE,
       pot: pot.ok,
       potVersion: pot.version,
+      potInstalled: pot.installed,
+      potError: pot.ok ? undefined : pot.error,
+      potLog: pot.ok ? undefined : await potLogTail(),
       ytdlp: await ytdlpVersion(),
       clients: YT_CLIENTS
     });
