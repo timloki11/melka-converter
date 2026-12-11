@@ -41,6 +41,8 @@ RUN apt-get update \
  && YT_SITE="$(python3 -c 'import yt_dlp, os; print(os.path.dirname(yt_dlp.__file__))')" \
  && rm -rf "$YT_SITE" \
  && cp -a /tmp/yt-dlp/yt_dlp "$YT_SITE" \
+ && python3 -m compileall -q -f "$YT_SITE" \
+ && python3 -m compileall -q -f /usr/local/lib/python3.11/dist-packages/protobug \
  && rm -rf /tmp/yt-dlp /tmp/yt-dlp-sabr.tar.gz \
  && yt-dlp --version
 
