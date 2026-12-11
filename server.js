@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v14-sabr-2026-12-11";
+const BUILD = "v15-health-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -19,6 +19,7 @@ const SECRET = process.env.CONVERT_SECRET || "";
 let COOKIES_FILE = process.env.COOKIES_FILE || "";
 const COOKIES_B64 = process.env.COOKIES_B64 || "";
 let COOKIES_MODE = COOKIES_FILE ? "file" : COOKIES_B64 ? "b64" : "none";
+let cookiesReady = Promise.resolve();
 const MAX_BYTES = Number(process.env.MAX_BYTES || 60 * 1024 * 1024);
 const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 30000);
 
@@ -565,10 +566,13 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   if (req.method === "GET" && req.url === "/health") {
-    const pot = await potStatus();
-    const sabr = await sabrInstalled();
+    // Respond immediately from cache. Render's deploy health check must never
+    // wait on a subprocess, the token provider, or the cookie file: a slow
+    // first response makes the whole deploy time out even though the app is up.
+    const pot = POT_CACHE;
+    const sabr = SABR_BUILD || { downloader: false, protobug: false };
     sendJson(res, 200, {
       ok: true,
       build: BUILD,
@@ -576,15 +580,19 @@ const server = http.createServer(async (req, res) => {
       cookiesMode: COOKIES_MODE,
       pot: pot.ok,
       potVersion: pot.version,
-      potInstalled: pot.installed,
-      potPlugin: await potPluginInstalled(),
+      potInstalled: existsSync(POT_ENTRY),
+      potPlugin: POT_PLUGIN === true,
       sabr: sabr.downloader,
       protobug: sabr.protobug,
       potError: pot.ok ? undefined : pot.error,
-      potLog: pot.ok ? undefined : await potLogTail(),
-      ytdlp: await ytdlpVersion(),
+      ytdlp: YTDLP_VERSION,
       clients: YT_CLIENTS
     });
+    // Warm the caches for the next request without blocking this one.
+    potStatus().catch(() => {});
+    sabrInstalled().catch(() => {});
+    potPluginInstalled().catch(() => {});
+    ytdlpVersion().catch(() => {});
     return;
   }
 
@@ -702,6 +710,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const body = JSON.parse(raw || "{}");
+    await cookiesReady;
     const { data, mime, ext, title, artist, duration, client } = await convert(body);
 
     res.writeHead(200, {
@@ -719,7 +728,26 @@ const server = http.createServer(async (req, res) => {
     console.error("convert error:", err.message || String(err));
     sendJson(res, err.status || 500, { error: err.message || "Conversion failed" });
   }
-});
+}
+
+const requestListener = (req, res) => {
+  Promise.resolve(handleRequest(req, res)).catch(err => {
+    console.error("request error:", err?.message || String(err));
+    if (!res.headersSent) sendJson(res, 500, { error: "Internal server error" });
+    else res.end();
+  });
+};
+
+function startServer(port) {
+  const s = http.createServer(requestListener);
+  s.on("error", err => {
+    console.error(`Server error on port ${port}:`, err.message || String(err));
+  });
+  s.listen(port, "0.0.0.0", () => {
+    console.log(`Melka converter ${BUILD} listening on :${port}`);
+  });
+  return s;
+}
 
 async function initCookies() {
   if (!COOKIES_FILE && !COOKIES_B64) return;
@@ -750,8 +778,14 @@ async function initCookies() {
   }
 }
 
-await initCookies();
-
-server.listen(PORT, () => {
-  console.log(`Melka converter ${BUILD} listening on :${PORT}`);
+// Start listening before touching the secret file: a slow or unavailable
+// mount must not delay the deploy health check. Conversions await this
+// promise, so they still get the writable cookie copy.
+cookiesReady = initCookies().catch(err => {
+  console.error("Failed to prepare cookies:", err?.message || String(err));
 });
+
+startServer(PORT);
+// Render checks the service on its assigned internal port. If PORT was not
+// injected for any reason, make sure 10000 is also open.
+if (PORT !== 10000) startServer(10000);
