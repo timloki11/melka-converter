@@ -115,6 +115,39 @@ def do_search(req):
     return {"entries": entries[:12]}
 
 
+def do_probe(req):
+    """List the formats YouTube offers for a target without downloading."""
+    opts = base_opts(req)
+    # `listformats` makes yt-dlp stop after extraction; plain skip_download
+    # still runs format selection and fails when only SABR/storyboards exist.
+    opts.update({
+        "listformats": True,
+    })
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(req["target"], download=False)
+    formats = []
+    for f in (info or {}).get("formats") or []:
+        formats.append({
+            "id": f.get("format_id") or "",
+            "ext": f.get("ext") or "",
+            "protocol": f.get("protocol") or "",
+            "acodec": f.get("acodec") or "",
+            "vcodec": f.get("vcodec") or "",
+            "abr": f.get("abr") or 0,
+            "tbr": f.get("tbr") or 0,
+            "filesize": f.get("filesize") or f.get("filesize_approx") or 0,
+        })
+    return {
+        "ok": True,
+        "title": (info or {}).get("title") or "",
+        "id": (info or {}).get("id") or "",
+        "duration": (info or {}).get("duration") or 0,
+        "count": len(formats),
+        "protocols": sorted({f["protocol"] for f in formats if f["protocol"]}),
+        "formats": formats,
+    }
+
+
 def do_download(req):
     opts = base_opts(req)
     opts.update({
@@ -196,7 +229,14 @@ def main():
             break
         try:
             op = req.get("op") or "download"
-            result = do_search(req) if op == "search" else do_download(req)
+            t0 = time.time()
+            if op == "search":
+                result = do_search(req)
+            elif op == "probe":
+                result = do_probe(req)
+            else:
+                result = do_download(req)
+            result["ms"] = int((time.time() - t0) * 1000)
             result["id"] = rid
             emit(result)
         except Exception as err:

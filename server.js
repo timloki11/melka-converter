@@ -2,13 +2,13 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createWriteStream } from "node:fs";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v18-bridge-2026-12-11";
+const BUILD = "v19-deliver-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -296,7 +296,7 @@ function waitForBridge(timeoutMs) {
 
 async function bridgeRequest(payload, timeoutMs) {
   const started = Date.now();
-  await waitForBridge(Math.max(2000, Math.min(timeoutMs - 5000, 15000)));
+  await waitForBridge(Math.max(2000, Math.min(timeoutMs - 5000, 60000)));
   const proc = bridge.proc;
   if (!proc || !bridge.ready) {
     throw Object.assign(new Error("Converter is not ready"), { status: 503 });
@@ -360,14 +360,14 @@ function scoreYouTubeCandidate(entry, wantTitle, wantArtist) {
   return score;
 }
 
-async function pickYouTubeTarget(query, wantTitle, wantArtist) {
+async function pickYouTubeTarget(query, wantTitle, wantArtist, timeoutMs = Math.min(STEP_TIMEOUT_MS, 10000)) {
   const res = await bridgeRequest(
     {
       op: "search",
       target: `ytsearch6:${query}`,
       cookiesFile: COOKIES_FILE || ""
     },
-    Math.min(STEP_TIMEOUT_MS, 10000)
+    timeoutMs
   );
   const entries = res.ok && Array.isArray(res.entries) ? res.entries : [];
 
@@ -430,6 +430,14 @@ function formatSelector(fmt, sabr) {
     : "bestaudio/best";
 }
 
+function extractorArgsFor(client, sabr) {
+  if (sabr) {
+    return { youtube: { formats: ["duplicate"], player_client: ["web"], webpage_client: ["web"] } };
+  }
+  if (client) return { youtube: { player_client: [client] } };
+  return null;
+}
+
 function mimeForExt(ext) {
   switch (String(ext).toLowerCase()) {
     case "m4a":
@@ -485,9 +493,15 @@ const YT_CLIENTS = [
   "android_music"
 ];
 
-async function downloadYouTube(fmt, baseDir, target, startedAt = Date.now()) {
+async function downloadYouTube(
+  fmt,
+  baseDir,
+  target,
+  startedAt = Date.now(),
+  budgetMs = CONVERT_BUDGET_MS,
+  stepTimeoutMs = STEP_TIMEOUT_MS
+) {
   const started = startedAt;
-  const budgetMs = CONVERT_BUDGET_MS;
   const native = fmt.ext === "m4a";
   let lastErr = null;
   let sawBotCheck = false;
@@ -520,10 +534,11 @@ async function downloadYouTube(fmt, baseDir, target, startedAt = Date.now()) {
           format: formatSelector(fmt, sabr),
           sabr,
           client: sabr ? "" : client,
+          extractorArgs: extractorArgsFor(sabr ? "" : client, sabr),
           audioFormat: native ? "" : fmt.ytdlp,
           cookiesFile: COOKIES_FILE || ""
         },
-        Math.min(STEP_TIMEOUT_MS, remaining)
+        Math.min(stepTimeoutMs, remaining)
       );
 
       if (!res.ok) {
@@ -569,7 +584,7 @@ async function downloadYouTube(fmt, baseDir, target, startedAt = Date.now()) {
   );
 }
 
-async function convert(body) {
+async function convert(body, budgetMs = CONVERT_BUDGET_MS, stepTimeoutMs = STEP_TIMEOUT_MS) {
   const fmt = FORMATS[body.format];
   if (!fmt) throw Object.assign(new Error("Unsupported format"), { status: 400 });
 
@@ -588,10 +603,15 @@ async function convert(body) {
       const wantArtist = String(body.artist || "").trim();
       let target = `ytsearch1:${query}`;
       if (wantTitle) {
-        const picked = await pickYouTubeTarget(query, wantTitle, wantArtist).catch(() => null);
+        const picked = await pickYouTubeTarget(
+          query,
+          wantTitle,
+          wantArtist,
+          Math.min(stepTimeoutMs, 30000)
+        ).catch(() => null);
         if (picked) target = picked;
       }
-      const result = await downloadYouTube(fmt, dir, target, started);
+      const result = await downloadYouTube(fmt, dir, target, started, budgetMs, stepTimeoutMs);
       output = result.output;
       metaDir = result.dir;
       usedClient = result.client;
@@ -613,11 +633,11 @@ async function convert(body) {
 
       if (isDirectAudio) {
         const input = path.join(dir, "input");
-        await downloadToFile(url, input, STEP_TIMEOUT_MS);
+        await downloadToFile(url, input, Math.min(stepTimeoutMs, 180000));
         output = path.join(dir, `out.${fmt.ext}`);
-        await run("ffmpeg", ["-y", "-i", input, ...fmt.ffmpeg, output], STEP_TIMEOUT_MS);
+        await run("ffmpeg", ["-y", "-i", input, ...fmt.ffmpeg, output], stepTimeoutMs);
       } else {
-        const result = await downloadYouTube(fmt, dir, url, started);
+        const result = await downloadYouTube(fmt, dir, url, started, budgetMs, stepTimeoutMs);
         output = result.output;
         metaDir = result.dir;
         usedClient = result.client;
@@ -638,6 +658,176 @@ async function convert(body) {
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+// ---------------------------------------------------------------------------
+// Async delivery
+//
+// Cloudflare Workers cancel background work 30s after the webhook response, so
+// proxying a 9 MB YouTube download through the bot can never be reliable on
+// Render's free CPU. Instead the bot hands the job to us and we post the audio
+// to Telegram ourselves, with no client-side deadline.
+// ---------------------------------------------------------------------------
+
+const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || "";
+const JOB_BUDGET_MS = Number(process.env.JOB_BUDGET_MS || 600000);
+const JOB_STEP_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MS || 300000);
+const TG_FILE_TTL_MS = 12 * 60 * 60 * 1000;
+
+let jobSeq = 0;
+const jobQueue = [];
+const jobs = new Map();
+const tgFileCache = new Map();
+let jobRunning = false;
+
+function escapeHtml(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function safeFileName(text, fallback = "audio") {
+  const base = String(text || "")
+    .replace(/\.[a-z0-9]{2,5}$/i, "")
+    .replace(/[^\p{L}\p{N} _.-]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return base || fallback;
+}
+
+function tgCacheKey(body) {
+  const seed = `${body.format}|${body.title || ""}|${body.artist || ""}|${body.query || ""}|${body.url || ""}`;
+  return seed.toLowerCase().slice(0, 300);
+}
+
+function tgCacheGet(key) {
+  const hit = tgFileCache.get(key);
+  if (!hit) return "";
+  if (Date.now() - hit.at > TG_FILE_TTL_MS) {
+    tgFileCache.delete(key);
+    return "";
+  }
+  return hit.fileId;
+}
+
+async function telegramFetch(method, payload, timeoutMs = 180000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/${method}`, {
+      method: "POST",
+      body: payload,
+      signal: ctl.signal
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { ok: res.ok && json?.ok !== false, status: res.status, json, text: text.slice(0, 400) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function deliverTelegram(job, data, ext, mime, meta) {
+  const title = String(job.body.title || meta.title || "Audio").trim();
+  const artist = String(job.body.artist || meta.artist || "").trim();
+  const duration = Number(job.body.duration || meta.duration || 0) || 0;
+  const caption =
+    job.caption ||
+    `🎧 <b>${escapeHtml(title)}</b>${artist ? ` — ${escapeHtml(artist)}` : ""}\n✅ <i>Full Song</i>`;
+
+  const fileId = tgCacheGet(tgCacheKey(job.body));
+  if (fileId) {
+    const payload = {
+      chat_id: job.chatId,
+      audio: fileId,
+      caption,
+      parse_mode: "HTML"
+    };
+    if (job.replyTo) payload.reply_to_message_id = job.replyTo;
+    const r = await telegramFetch("sendAudio", JSON.stringify(payload), 30000);
+    if (r.ok) return r.json?.result?.audio?.file_id || fileId;
+  }
+
+  const form = new FormData();
+  form.append("chat_id", String(job.chatId));
+  if (job.replyTo) form.append("reply_to_message_id", String(job.replyTo));
+  form.append("caption", caption);
+  form.append("parse_mode", "HTML");
+  if (title) form.append("title", title);
+  if (artist) form.append("performer", artist);
+  if (duration) form.append("duration", String(Math.round(duration)));
+  form.append("audio", new Blob([data], { type: mime || "audio/mp4" }), `${safeFileName(title)}.${ext}`);
+
+  const r = await telegramFetch("sendAudio", form, 240000);
+  if (!r.ok) {
+    const detail = r.json?.description || r.text || `HTTP ${r.status}`;
+    throw new Error(`Telegram rejected the audio: ${detail}`);
+  }
+  return r.json?.result?.audio?.file_id || r.json?.result?.document?.file_id || "";
+}
+
+async function sendJobMessage(job, text) {
+  if (!TELEGRAM_TOKEN) return;
+  const payload = { chat_id: job.chatId, text, parse_mode: "HTML" };
+  if (job.replyTo) payload.reply_to_message_id = job.replyTo;
+  await telegramFetch("sendMessage", JSON.stringify(payload), 20000).catch(() => {});
+}
+
+async function runJob(job) {
+  try {
+    await cookiesReady;
+    if (!tgCacheGet(tgCacheKey(job.body))) {
+      await sendJobMessage(
+        job,
+        `🎧 <b>Preparing your song…</b>\n<i>This can take 1–3 minutes. I'll send the audio here as soon as it's ready.</i>`
+      );
+    }
+    const out = await convert(job.body, JOB_BUDGET_MS, JOB_STEP_TIMEOUT_MS);
+    const fileId = await deliverTelegram(job, out.data, out.ext, out.mime, out);
+    if (fileId) tgFileCache.set(tgCacheKey(job.body), { fileId, at: Date.now() });
+    job.status = "done";
+  } catch (err) {
+    job.status = "error";
+    job.error = String(err?.message || err).slice(0, 400);
+    console.error(`[job ${job.id}] ${job.error}`);
+    await sendJobMessage(
+      job,
+      `⚠️ <b>Song download failed</b>\n<code>${escapeHtml(job.error)}</code>`
+    );
+  }
+}
+
+async function pumpJobs() {
+  if (jobRunning) return;
+  jobRunning = true;
+  try {
+    while (jobQueue.length) {
+      const job = jobQueue.shift();
+      job.status = "running";
+      await runJob(job);
+    }
+  } finally {
+    jobRunning = false;
+  }
+}
+
+function enqueueJob(job) {
+  if (jobQueue.length > 12) {
+    throw Object.assign(new Error("Converter is busy, try again in a minute"), { status: 429 });
+  }
+  jobQueue.push(job);
+  jobs.set(job.id, job);
+  if (jobs.size > 40) {
+    const oldest = jobs.keys().next().value;
+    jobs.delete(oldest);
+  }
+  pumpJobs().catch(() => {});
+  return job;
 }
 
 async function cookieNames() {
@@ -769,6 +959,8 @@ async function handleRequest(req, res) {
       bridgeLog: bridge.ready ? undefined : bridge.lastOutput.slice(-600) || undefined,
       potError: pot.ok ? undefined : pot.error,
       ytdlp: bridge.version || YTDLP_VERSION,
+      deliver: TELEGRAM_TOKEN ? "ready" : "missing",
+      jobs: jobQueue.length + (jobRunning ? 1 : 0),
       clients: YT_CLIENTS
     });
     // Only the cheap token-provider ping runs in the background. Do not spawn
@@ -799,6 +991,74 @@ async function handleRequest(req, res) {
       ])
     ]);
     sendJson(res, 200, { build: BUILD, potLog: await potLogTail(), runs });
+    return;
+  }
+
+  if (req.method === "GET" && req.url?.startsWith("/bridge")) {
+    if (SECRET && req.headers["x-convert-key"] !== SECRET) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+    const u = new URL(req.url, "http://localhost");
+    const target = u.searchParams.get("url") || "https://www.youtube.com/watch?v=Ax4IuZjL2F8";
+    const sabr = u.searchParams.get("sabr") === "1";
+    const client = u.searchParams.get("client") || "";
+    const cookiesFile = u.searchParams.get("nocookies") === "1" ? "" : COOKIES_FILE || "";
+    const op = u.searchParams.get("op") || (u.searchParams.get("probe") === "1" ? "probe" : "");
+    let probe = null;
+    let download = null;
+    if (op === "probe" || op === "download") {
+      const t0 = Date.now();
+      let dir = null;
+      try {
+        const payload = {
+          op,
+          target,
+          extractorArgs: extractorArgsFor(client, sabr),
+          cookiesFile
+        };
+        if (op === "download") {
+          dir = await mkdtemp(path.join(tmpdir(), "melka-debug-"));
+          const fmt = FORMATS[u.searchParams.get("format") || "m4a"] || FORMATS.m4a;
+          Object.assign(payload, {
+            dir,
+            format: formatSelector(fmt, sabr),
+            audioFormat: "",
+            client: sabr ? "" : client
+          });
+        }
+        let res = await bridgeRequest(payload, Number(u.searchParams.get("timeout") || 300000));
+        if (op === "download" && res?.file) {
+          const st = await stat(res.file).catch(() => null);
+          res = { ...res, bytes: st ? st.size : 0 };
+        }
+        if (op === "probe") probe = res;
+        else download = res;
+      } catch (err) {
+        const info = { ok: false, error: err?.message || String(err) };
+        if (op === "probe") probe = info;
+        else download = info;
+      } finally {
+        if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
+        const ms = Date.now() - t0;
+        if (op === "probe" && probe) probe.ms = ms;
+        if (op === "download" && download) download.ms = ms;
+      }
+    }
+    sendJson(res, 200, {
+      build: BUILD,
+      ready: bridge.ready,
+      starting: bridge.starting,
+      version: bridge.version,
+      importMs: bridge.importMs,
+      sabr: bridge.sabr,
+      protobug: bridge.protobug,
+      potPlugin: bridge.potPlugin,
+      error: bridge.error || undefined,
+      log: bridge.lastOutput.slice(-3500),
+      probe,
+      download
+    });
     return;
   }
 
@@ -895,6 +1155,66 @@ async function handleRequest(req, res) {
       target,
       results
     });
+    return;
+  }
+
+  if (req.method === "GET" && req.url?.startsWith("/job/")) {
+    if (SECRET && req.headers["x-convert-key"] !== SECRET) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+    const id = req.url.slice("/job/".length).split("?")[0];
+    const job = jobs.get(id);
+    if (!job) {
+      sendJson(res, 404, { error: "Unknown job" });
+      return;
+    }
+    sendJson(res, 200, {
+      id: job.id,
+      status: job.status,
+      error: job.error || undefined,
+      ageMs: Date.now() - job.createdAt,
+      queued: jobQueue.length,
+      running: jobRunning
+    });
+    return;
+  }
+
+  if (req.method === "POST" && req.url?.startsWith("/deliver")) {
+    if (SECRET && req.headers["x-convert-key"] !== SECRET) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+    if (!TELEGRAM_TOKEN) {
+      sendJson(res, 501, { error: "Converter has no TELEGRAM_TOKEN configured" });
+      return;
+    }
+    let raw = "";
+    try {
+      for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > 1_000_000) throw new Error("Request body too large");
+      }
+      const body = JSON.parse(raw || "{}");
+      if (!body.chatId) throw Object.assign(new Error("Missing chatId"), { status: 400 });
+      if (!FORMATS[body.format]) throw Object.assign(new Error("Unsupported format"), { status: 400 });
+      if (body.source !== "query" && body.source !== "url") {
+        throw Object.assign(new Error("Unknown source"), { status: 400 });
+      }
+      const job = {
+        id: `j${++jobSeq}`,
+        chatId: String(body.chatId),
+        replyTo: body.replyTo ? Number(body.replyTo) : 0,
+        caption: typeof body.caption === "string" ? body.caption.slice(0, 1000) : "",
+        body,
+        status: "queued",
+        createdAt: Date.now()
+      };
+      enqueueJob(job);
+      sendJson(res, 202, { ok: true, id: job.id, queued: jobQueue.length });
+    } catch (err) {
+      sendJson(res, err.status || 500, { error: err.message || "Delivery failed" });
+    }
     return;
   }
 

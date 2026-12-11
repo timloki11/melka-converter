@@ -9,5 +9,11 @@ services:
     envVars:
       - key: CONVERT_SECRET
         sync: false
+      - key: TELEGRAM_TOKEN
+        sync: false
       - key: CONVERT_TIMEOUT_MS
-        value: "20000"
+        value: "38000"
+      - key: JOB_TIMEOUT_MS
+        value: "300000"
+      - key: JOB_BUDGET_MS
+        value: "600000"
