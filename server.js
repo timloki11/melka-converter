@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v11-pot-verbose-2026-12-11";
+const BUILD = "v12-nightly-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -457,7 +457,8 @@ async function cookieNames() {
 }
 
 async function potStatus() {
-  if (POT_CACHE.at && Date.now() - POT_CACHE.at < 30000) return POT_CACHE;
+  const ttl = POT_CACHE.ok ? 30000 : 4000;
+  if (POT_CACHE.at && Date.now() - POT_CACHE.at < ttl) return POT_CACHE;
   const installed = existsSync(POT_ENTRY);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 2500);
