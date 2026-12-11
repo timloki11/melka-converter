@@ -35,9 +35,14 @@ RUN apt-get update \
       libgif7 \
       librsvg2-2 \
  && rm -rf /var/lib/apt/lists/* \
- && pip3 install --break-system-packages --force-reinstall \
-      "yt-dlp[default] @ https://codeload.github.com/coletdjnz/yt-dlp-dev/tar.gz/ab909a8d7471e17b2ad891ac55c334630ab39824" \
- && pip3 install --break-system-packages bgutil-ytdlp-pot-provider==2.0.2
+ && pip3 install --break-system-packages -U --pre "yt-dlp[default]" bgutil-ytdlp-pot-provider==2.0.2 protobug==1.0.0 \
+ && curl -fsSL -o /tmp/yt-dlp-sabr.tar.gz https://github.com/bashonly/yt-dlp/releases/download/sabr/yt-dlp.tar.gz \
+ && tar -xzf /tmp/yt-dlp-sabr.tar.gz -C /tmp \
+ && YT_SITE="$(python3 -c 'import yt_dlp, os; print(os.path.dirname(yt_dlp.__file__))')" \
+ && rm -rf "$YT_SITE" \
+ && cp -a /tmp/yt-dlp/yt_dlp "$YT_SITE" \
+ && rm -rf /tmp/yt-dlp /tmp/yt-dlp-sabr.tar.gz \
+ && yt-dlp --version
 
 # PO-token provider (BotGuard). yt-dlp's plugin finds it on 127.0.0.1:4416.
 COPY --from=potbuild /opt/bgutil /opt/bgutil
