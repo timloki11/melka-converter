@@ -35,7 +35,9 @@ RUN apt-get update \
       libgif7 \
       librsvg2-2 \
  && rm -rf /var/lib/apt/lists/* \
- && pip3 install --break-system-packages -U --pre yt-dlp bgutil-ytdlp-pot-provider==2.0.2
+ && pip3 install --break-system-packages --force-reinstall \
+      "yt-dlp[default] @ https://codeload.github.com/coletdjnz/yt-dlp-dev/tar.gz/ab909a8d7471e17b2ad891ac55c334630ab39824" \
+ && pip3 install --break-system-packages bgutil-ytdlp-pot-provider==2.0.2
 
 # PO-token provider (BotGuard). yt-dlp's plugin finds it on 127.0.0.1:4416.
 COPY --from=potbuild /opt/bgutil /opt/bgutil
