@@ -1,4 +1,25 @@
-FROM node:20-bookworm-slim
+# Build the bgutil PO-token provider once, in a throwaway stage, so the runtime
+# image does not need compilers or dev dependencies.
+FROM node:22-bookworm-slim AS potbuild
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      git \
+      python3 \
+      make \
+      g++ \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch 2.0.2 \
+      https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
+ && cd /opt/bgutil/server \
+ && npm ci --no-audit --no-fund \
+ && npx tsc \
+ && npm prune --omit=dev \
+ && rm -rf /opt/bgutil/.git
+
+FROM node:22-bookworm-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -8,13 +29,18 @@ RUN apt-get update \
       ca-certificates \
       curl \
  && rm -rf /var/lib/apt/lists/* \
- && pip3 install --break-system-packages -U yt-dlp
+ && pip3 install --break-system-packages -U yt-dlp bgutil-ytdlp-pot-provider==2.0.2
+
+# PO-token provider (BotGuard). yt-dlp's plugin finds it on 127.0.0.1:4416.
+COPY --from=potbuild /opt/bgutil /opt/bgutil
 
 WORKDIR /app
 
 COPY package.json server.js ./
 
 ENV PORT=8080
+ENV POT_URL=http://127.0.0.1:4416
 EXPOSE 8080
 
-CMD ["node", "server.js"]
+# Run the provider in the background, then the converter in the foreground.
+CMD ["sh", "-c", "node /opt/bgutil/server/build/main.js --host 127.0.0.1 --port 4416 & exec node server.js"]
