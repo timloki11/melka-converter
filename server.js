@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v12-nightly-2026-12-11";
+const BUILD = "v13-formats-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -555,6 +555,7 @@ const server = http.createServer(async (req, res) => {
     const only = (u.searchParams.get("clients") || "").split(",").map(s => s.trim()).filter(Boolean);
     const verbose = u.searchParams.get("verbose") === "1";
     const noCookies = u.searchParams.get("nocookies") === "1";
+    const formatsMode = u.searchParams.get("formats") === "1";
     const list = only.length ? only : ["", ...YT_CLIENTS];
     const started = Date.now();
     const results = [];
@@ -576,6 +577,28 @@ const server = http.createServer(async (req, res) => {
       if (COOKIES_FILE && !noCookies) args.push("--cookies", COOKIES_FILE);
       if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
       const t0 = Date.now();
+      if (formatsMode) {
+        const r = await runCaptureAll(
+          "yt-dlp",
+          [
+            "-F",
+            "--no-warnings",
+            "--no-playlist",
+            target,
+            ...(COOKIES_FILE && !noCookies ? ["--cookies", COOKIES_FILE] : []),
+            ...(client ? ["--extractor-args", `youtube:player_client=${client}`] : [])
+          ],
+          25000
+        );
+        const table = r.out
+          .split(/\r?\n/)
+          .filter(l => l.trim())
+          .slice(-45)
+          .join("\n")
+          .slice(-2600);
+        results.push({ client: client || "default", ok: r.code === 0, ms: Date.now() - t0, table });
+        continue;
+      }
       if (verbose) {
         const r = await runCaptureAll("yt-dlp", [...args, "-v"], 25000);
         const log = r.out
