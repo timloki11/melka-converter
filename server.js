@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v10-pot-diagnostics-2026-12-11";
+const BUILD = "v11-pot-verbose-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -100,6 +100,31 @@ function runCapture(cmd, args, timeoutMs) {
       clearTimeout(timer);
       if (code === 0) resolve(stdout);
       else reject(new Error(`${cmd} exited with ${code}: ${stderr.slice(-1200)}`));
+    });
+  });
+}
+
+function runCaptureAll(cmd, args, timeoutMs) {
+  return new Promise(resolve => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve({ code: -1, out: `${out}\n[timed out after ${timeoutMs}ms]` });
+    }, timeoutMs);
+    const push = chunk => {
+      out += chunk.toString();
+      if (out.length > 200000) out = out.slice(-200000);
+    };
+    child.stdout.on("data", push);
+    child.stderr.on("data", push);
+    child.on("error", err => {
+      clearTimeout(timer);
+      resolve({ code: -1, out: `${out}\n${err.message || err}` });
+    });
+    child.on("close", code => {
+      clearTimeout(timer);
+      resolve({ code, out });
     });
   });
 }
@@ -475,6 +500,25 @@ async function ytdlpVersion() {
   return YTDLP_VERSION;
 }
 
+let POT_PLUGIN = null;
+async function potPluginInstalled() {
+  if (POT_PLUGIN !== null) return POT_PLUGIN;
+  try {
+    const out = await runCapture(
+      "python3",
+      [
+        "-c",
+        "import importlib.util as u;print(int(u.find_spec('yt_dlp_plugins.extractor.getpot_bgutil_http') is not None))"
+      ],
+      10000
+    );
+    POT_PLUGIN = String(out).trim() === "1";
+  } catch {
+    POT_PLUGIN = false;
+  }
+  return POT_PLUGIN;
+}
+
 function sendJson(res, status, payload) {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   res.end(JSON.stringify(payload));
@@ -491,6 +535,7 @@ const server = http.createServer(async (req, res) => {
       pot: pot.ok,
       potVersion: pot.version,
       potInstalled: pot.installed,
+      potPlugin: await potPluginInstalled(),
       potError: pot.ok ? undefined : pot.error,
       potLog: pot.ok ? undefined : await potLogTail(),
       ytdlp: await ytdlpVersion(),
@@ -507,6 +552,8 @@ const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://localhost");
     const target = u.searchParams.get("url") || "https://www.youtube.com/watch?v=Ax4IuZjL2F8";
     const only = (u.searchParams.get("clients") || "").split(",").map(s => s.trim()).filter(Boolean);
+    const verbose = u.searchParams.get("verbose") === "1";
+    const noCookies = u.searchParams.get("nocookies") === "1";
     const list = only.length ? only : ["", ...YT_CLIENTS];
     const started = Date.now();
     const results = [];
@@ -525,9 +572,20 @@ const server = http.createServer(async (req, res) => {
         "%(format_id)s|%(ext)s|%(abr)s",
         target
       ];
-      if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
+      if (COOKIES_FILE && !noCookies) args.push("--cookies", COOKIES_FILE);
       if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
       const t0 = Date.now();
+      if (verbose) {
+        const r = await runCaptureAll("yt-dlp", [...args, "-v"], 25000);
+        const log = r.out
+          .split(/\r?\n/)
+          .filter(l => /\[pot|po_token|po token|player.?client|sign in|reload|nsig|player response|extracting url|bgutil/i.test(l))
+          .slice(-20)
+          .join("\n")
+          .slice(-2000);
+        results.push({ client: client || "default", ok: r.code === 0, ms: Date.now() - t0, log });
+        continue;
+      }
       try {
         const out = await runCapture("yt-dlp", args, 20000);
         results.push({ client: client || "default", ok: true, ms: Date.now() - t0, format: String(out).trim().slice(0, 60) });
