@@ -7,7 +7,10 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v8-clients-cookiecheck-2026-12-10";
+const BUILD = "v9-po-token-2026-12-10";
+const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
+let YTDLP_VERSION = "";
+let POT_CACHE = { at: 0, ok: false, version: "" };
 const PORT = Number(process.env.PORT || 8080);
 const SECRET = process.env.CONVERT_SECRET || "";
 let COOKIES_FILE = process.env.COOKIES_FILE || "";
@@ -262,23 +265,25 @@ async function findAnyAudio(dir) {
   return hit ? path.join(dir, hit) : null;
 }
 
-// YouTube blocks datacenter IPs with "Sign in to confirm you're not a bot".
-// Different player clients are blocked at different times, so try several.
-// `android_music` is the YouTube Music app client and is the least bot-checked.
+// YouTube blocks datacenter IPs with "Sign in to confirm you're not a bot", and
+// once a signed-in cookie jar is used the web player additionally demands a
+// proof-of-origin (PO) token. The container runs the bgutil provider, so the
+// web-based clients below are tried first (they can consume PO tokens); the
+// app clients remain as fallbacks.
 const YT_CLIENTS = [
-  "web_music",
-  "web_creator",
-  "android_music",
-  "android_vr",
-  "tv_embedded",
-  "ios",
+  "web",
   "mweb",
+  "tv",
+  "web_music",
+  "web_safari",
   "web_embedded",
   "tv_simply",
-  "web_safari",
+  "android_vr",
+  "ios",
   "android",
-  "tv",
-  "web"
+  "tv_embedded",
+  "web_creator",
+  "android_music"
 ];
 
 async function downloadYouTube(fmt, baseDir, target) {
@@ -289,9 +294,9 @@ async function downloadYouTube(fmt, baseDir, target) {
   let sawBotCheck = false;
   const failures = [];
 
-  // With cookies, the normal web client is the most reliable, so try it first.
-  // Without cookies, start with the client that most often slips past the check.
-  const base = COOKIES_FILE ? ["", ...YT_CLIENTS] : [...YT_CLIENTS, ""];
+  // With a signed-in jar, `web` (first in YT_CLIENTS) is the client that can
+  // consume PO tokens; the implicit default set is only used anonymously.
+  const base = COOKIES_FILE ? [...YT_CLIENTS] : ["", ...YT_CLIENTS];
   const attempts = [...new Set(base)];
 
   for (let i = 0; i < attempts.length; i++) {
@@ -423,6 +428,32 @@ async function cookieNames() {
   }
 }
 
+async function potStatus() {
+  if (POT_CACHE.at && Date.now() - POT_CACHE.at < 30000) return POT_CACHE;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 2500);
+  try {
+    const res = await fetch(`${POT_URL}/ping`, { signal: ctl.signal });
+    const body = await res.json();
+    POT_CACHE = { at: Date.now(), ok: Boolean(body && body.version), version: String(body?.version || "") };
+  } catch {
+    POT_CACHE = { at: Date.now(), ok: false, version: "" };
+  } finally {
+    clearTimeout(timer);
+  }
+  return POT_CACHE;
+}
+
+async function ytdlpVersion() {
+  if (YTDLP_VERSION) return YTDLP_VERSION;
+  try {
+    YTDLP_VERSION = String(await runCapture("yt-dlp", ["--version"], 10000)).trim();
+  } catch {
+    YTDLP_VERSION = "";
+  }
+  return YTDLP_VERSION;
+}
+
 function sendJson(res, status, payload) {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   res.end(JSON.stringify(payload));
@@ -430,11 +461,15 @@ function sendJson(res, status, payload) {
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
+    const pot = await potStatus();
     sendJson(res, 200, {
       ok: true,
       build: BUILD,
       cookies: Boolean(COOKIES_FILE),
       cookiesMode: COOKIES_MODE,
+      pot: pot.ok,
+      potVersion: pot.version,
+      ytdlp: await ytdlpVersion(),
       clients: YT_CLIENTS
     });
     return;
@@ -447,10 +482,12 @@ const server = http.createServer(async (req, res) => {
     }
     const u = new URL(req.url, "http://localhost");
     const target = u.searchParams.get("url") || "https://www.youtube.com/watch?v=Ax4IuZjL2F8";
+    const only = (u.searchParams.get("clients") || "").split(",").map(s => s.trim()).filter(Boolean);
+    const list = only.length ? only : ["", ...YT_CLIENTS];
     const started = Date.now();
     const results = [];
-    for (const client of ["", ...YT_CLIENTS]) {
-      if (Date.now() - started > 75000) {
+    for (const client of list) {
+      if (Date.now() - started > 88000) {
         results.push({ client: client || "default", ok: false, err: "skipped (time budget)" });
         continue;
       }
@@ -466,20 +503,25 @@ const server = http.createServer(async (req, res) => {
       ];
       if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
       if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
+      const t0 = Date.now();
       try {
-        const out = await runCapture("yt-dlp", args, 9000);
-        results.push({ client: client || "default", ok: true, format: String(out).trim().slice(0, 60) });
+        const out = await runCapture("yt-dlp", args, 20000);
+        results.push({ client: client || "default", ok: true, ms: Date.now() - t0, format: String(out).trim().slice(0, 60) });
       } catch (err) {
         const msg = String(err?.message || "")
           .replace(/^yt-dlp exited with 1:\s*/i, "")
           .replace(/\s+/g, " ")
-          .slice(0, 110);
-        results.push({ client: client || "default", ok: false, err: msg });
+          .slice(0, 140);
+        results.push({ client: client || "default", ok: false, ms: Date.now() - t0, err: msg });
       }
     }
+    const pot = await potStatus();
     sendJson(res, 200, {
       build: BUILD,
       cookiesMode: COOKIES_MODE,
+      pot: pot.ok,
+      potVersion: pot.version,
+      ytdlp: await ytdlpVersion(),
       cookieNames: await cookieNames(),
       target,
       results
