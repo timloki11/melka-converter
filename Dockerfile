@@ -35,7 +35,7 @@ RUN apt-get update \
       libgif7 \
       librsvg2-2 \
  && rm -rf /var/lib/apt/lists/* \
- && pip3 install --break-system-packages -U yt-dlp bgutil-ytdlp-pot-provider==2.0.2
+ && pip3 install --break-system-packages -U --pre yt-dlp bgutil-ytdlp-pot-provider==2.0.2
 
 # PO-token provider (BotGuard). yt-dlp's plugin finds it on 127.0.0.1:4416.
 COPY --from=potbuild /opt/bgutil /opt/bgutil
