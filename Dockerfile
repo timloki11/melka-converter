@@ -28,6 +28,12 @@ RUN apt-get update \
       python3-pip \
       ca-certificates \
       curl \
+      libcairo2 \
+      libpango-1.0-0 \
+      libpangocairo-1.0-0 \
+      libjpeg62-turbo \
+      libgif7 \
+      librsvg2-2 \
  && rm -rf /var/lib/apt/lists/* \
  && pip3 install --break-system-packages -U yt-dlp bgutil-ytdlp-pot-provider==2.0.2
 
@@ -43,4 +49,5 @@ ENV POT_URL=http://127.0.0.1:4416
 EXPOSE 8080
 
 # Run the provider in the background, then the converter in the foreground.
-CMD ["sh", "-c", "node /opt/bgutil/server/build/main.js --host 127.0.0.1 --port 4416 & exec node server.js"]
+# The provider's stderr is kept so /health can show why it failed to start.
+CMD ["sh", "-c", "node /opt/bgutil/server/build/main.js --host 127.0.0.1 --port 4416 > /tmp/pot.log 2>&1 & exec node server.js"]
