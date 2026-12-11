@@ -51,10 +51,12 @@ COPY --from=potbuild /opt/bgutil /opt/bgutil
 
 WORKDIR /app
 
-COPY package.json server.js ./
+COPY package.json server.js bridge.py ./
 
 ENV PORT=8080
 ENV POT_URL=http://127.0.0.1:4416
+ENV PYTHONUNBUFFERED=1
+ENV BRIDGE_SCRIPT=/app/bridge.py
 EXPOSE 8080
 
 # Run the provider in the background, then the converter in the foreground.

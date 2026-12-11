@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v15-health-2026-12-11";
+const BUILD = "v18-bridge-2026-12-11";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -21,7 +21,18 @@ const COOKIES_B64 = process.env.COOKIES_B64 || "";
 let COOKIES_MODE = COOKIES_FILE ? "file" : COOKIES_B64 ? "b64" : "none";
 let cookiesReady = Promise.resolve();
 const MAX_BYTES = Number(process.env.MAX_BYTES || 60 * 1024 * 1024);
-const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 30000);
+const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 38000);
+// Whole-request budget (search + download). The Worker gives up at 45s, so we
+// must answer before that even when the first client is slow.
+const CONVERT_BUDGET_MS = Number(process.env.CONVERT_BUDGET_MS || 40000);
+
+// The SABR build of yt-dlp imports a large protobuf module tree on every Python
+// start (13s cold / 3.6s warm even on a fast CPU). On Render's 0.1 CPU a fresh
+// process can never finish inside the Worker's 45s budget, so we keep one
+// Python process alive and give it one download at a time.
+const BRIDGE_SCRIPT = process.env.BRIDGE_SCRIPT || "/app/bridge.py";
+const BRIDGE_BOOT_TIMEOUT_MS = Number(process.env.BRIDGE_BOOT_TIMEOUT_MS || 300000);
+const BRIDGE_MARK = "@@BRIDGE@@";
 
 // Signed-in YouTube sessions are increasingly served SABR-only player
 // responses (no progressive/DASH URLs at all, just storyboards). The stock
@@ -137,6 +148,182 @@ function runCaptureAll(cmd, args, timeoutMs) {
   });
 }
 
+// --- Persistent yt-dlp worker ------------------------------------------------
+
+const bridge = {
+  proc: null,
+  ready: false,
+  starting: false,
+  stopping: false,
+  failures: 0,
+  startedAt: 0,
+  importMs: 0,
+  version: "",
+  sabr: false,
+  protobug: false,
+  potPlugin: false,
+  error: "",
+  lastOutput: "",
+  seq: 0,
+  pending: new Map()
+};
+
+function bridgeLog(line) {
+  if (!line) return;
+  bridge.lastOutput = `${bridge.lastOutput}\n${line}`.slice(-3000);
+}
+
+function rejectBridgePending(reason) {
+  for (const [id, entry] of bridge.pending) {
+    bridge.pending.delete(id);
+    clearTimeout(entry.timer);
+    entry.reject(Object.assign(new Error(reason), { status: 503 }));
+  }
+}
+
+function startBridge() {
+  if (bridge.proc || bridge.starting || bridge.stopping) return;
+  bridge.starting = true;
+  bridge.startedAt = Date.now();
+  bridge.error = "";
+
+  let child;
+  try {
+    child = spawn("python3", [BRIDGE_SCRIPT], { stdio: ["pipe", "pipe", "pipe"] });
+  } catch (err) {
+    bridge.starting = false;
+    bridge.error = err?.message || String(err);
+    console.error("yt-dlp bridge spawn failed:", bridge.error);
+    return;
+  }
+  bridge.proc = child;
+
+  let buffer = "";
+  child.stdout.on("data", chunk => {
+    buffer += chunk.toString();
+    let nl;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line) continue;
+      if (!line.startsWith(BRIDGE_MARK)) {
+        bridgeLog(line);
+        continue;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(line.slice(BRIDGE_MARK.length));
+      } catch {
+        continue;
+      }
+      if (msg.id === "boot") {
+        bridge.starting = false;
+        bridge.ready = Boolean(msg.ok);
+        bridge.importMs = Number(msg.ms || Date.now() - bridge.startedAt);
+        bridge.version = String(msg.version || "");
+        bridge.sabr = Boolean(msg.sabr);
+        bridge.protobug = Boolean(msg.protobug);
+        bridge.potPlugin = Boolean(msg.potPlugin);
+        if (msg.pluginError) bridgeLog(`plugin error: ${msg.pluginError}`);
+        if (!msg.ok) {
+          bridge.error = String(msg.error || "yt-dlp worker failed to start");
+          console.error(`yt-dlp bridge failed after ${bridge.importMs}ms: ${bridge.error}`);
+        } else {
+          bridge.failures = 0;
+          console.log(`yt-dlp bridge ready in ${bridge.importMs}ms (${bridge.version})`);
+        }
+        continue;
+      }
+      const entry = bridge.pending.get(msg.id);
+      if (!entry) continue;
+      bridge.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      entry.resolve(msg);
+    }
+  });
+
+  child.stderr.on("data", chunk => bridgeLog(chunk.toString()));
+  child.stdin.on("error", () => {});
+  child.on("error", err => {
+    bridge.error = err?.message || String(err);
+    bridgeLog(`spawn error: ${bridge.error}`);
+  });
+  child.on("exit", code => {
+    const wasReady = bridge.ready;
+    bridge.proc = null;
+    bridge.starting = false;
+    bridge.ready = false;
+    rejectBridgePending(`yt-dlp worker exited (code ${code})`);
+    bridgeLog(`worker exited with code ${code}`);
+    if (wasReady) bridge.failures = 0;
+    else bridge.failures = Math.min((bridge.failures || 0) + 1, 6);
+    const delay = wasReady ? 3000 : Math.min(120000, 3000 * 2 ** bridge.failures);
+    if (!bridge.stopping) setTimeout(startBridge, delay).unref?.();
+  });
+
+  const bootTimer = setTimeout(() => {
+    if (bridge.starting) {
+      bridge.error = `yt-dlp worker did not start within ${Math.round(BRIDGE_BOOT_TIMEOUT_MS / 1000)}s`;
+      bridgeLog(bridge.error);
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }
+  }, BRIDGE_BOOT_TIMEOUT_MS);
+  bootTimer.unref?.();
+}
+
+function waitForBridge(timeoutMs) {
+  if (bridge.ready) return Promise.resolve();
+  if (bridge.error) {
+    return Promise.reject(Object.assign(new Error(`Converter not ready: ${bridge.error}`), { status: 503 }));
+  }
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (bridge.ready) return resolve();
+      if (bridge.error) {
+        return reject(Object.assign(new Error(`Converter not ready: ${bridge.error}`), { status: 503 }));
+      }
+      if (Date.now() >= deadline) {
+        return reject(Object.assign(new Error("Converter is still warming up. Try again in ~30 seconds."), { status: 503 }));
+      }
+      setTimeout(tick, 500);
+    };
+    tick();
+  });
+}
+
+async function bridgeRequest(payload, timeoutMs) {
+  const started = Date.now();
+  await waitForBridge(Math.max(2000, Math.min(timeoutMs - 5000, 15000)));
+  const proc = bridge.proc;
+  if (!proc || !bridge.ready) {
+    throw Object.assign(new Error("Converter is not ready"), { status: 503 });
+  }
+  const left = Math.max(1000, timeoutMs - (Date.now() - started));
+  const id = ++bridge.seq;
+  return new Promise((resolve, reject) => {
+    const entry = { resolve, reject, timer: null };
+    entry.timer = setTimeout(() => {
+      bridge.pending.delete(id);
+      bridgeLog(`request ${id} timed out after ${left}ms`);
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+      reject(Object.assign(new Error("yt-dlp download timed out"), { status: 504 }));
+    }, left);
+    bridge.pending.set(id, entry);
+    try {
+      proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+    } catch (err) {
+      bridge.pending.delete(id);
+      clearTimeout(entry.timer);
+      reject(Object.assign(new Error(err?.message || "worker write failed"), { status: 503 }));
+    }
+  });
+}
+
 // --- Picking the right YouTube search result (avoids wrong songs/covers) ---
 
 function normalizeText(str) {
@@ -174,22 +361,15 @@ function scoreYouTubeCandidate(entry, wantTitle, wantArtist) {
 }
 
 async function pickYouTubeTarget(query, wantTitle, wantArtist) {
-  const args = ["--flat-playlist", "--dump-json", "--skip-download", "--no-warnings", "--no-playlist", `ytsearch6:${query}`];
-  if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
-
-  const out = await runCapture("yt-dlp", args, Math.min(STEP_TIMEOUT_MS, 8000));
-  const entries = String(out)
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(Boolean)
-    .map(line => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
+  const res = await bridgeRequest(
+    {
+      op: "search",
+      target: `ytsearch6:${query}`,
+      cookiesFile: COOKIES_FILE || ""
+    },
+    Math.min(STEP_TIMEOUT_MS, 10000)
+  );
+  const entries = res.ok && Array.isArray(res.entries) ? res.entries : [];
 
   let best = null;
   for (const entry of entries) {
@@ -238,41 +418,16 @@ async function readInfo(dir) {
   }
 }
 
-function ytdlpArgs(fmt, dir, target, client, options = {}) {
-  // Render's free plan has 0.1 CPU, so a real transcode of a several-minute
-  // song would exceed the Worker's 45s timeout. For m4a we therefore download
-  // the native audio stream and send it as-is (no ffmpeg at all). Other
-  // formats are only produced for explicit user conversions.
+function formatSelector(fmt, sabr) {
   const native = fmt.ext === "m4a";
-  const sabr = Boolean(options.sabr);
-  const selector = native
-    ? sabr
+  if (native) {
+    return sabr
       ? "ba[protocol=sabr][ext=m4a]/ba[protocol=sabr]/ba[ext=m4a]/ba/b"
-      : "ba[ext=m4a]/ba/b"
-    : sabr
-      ? "bestaudio[protocol=sabr][ext=m4a]/bestaudio[protocol=sabr]/bestaudio/best"
-      : "bestaudio/best";
-  const args = [
-    "-f",
-    selector,
-    "--no-playlist",
-    "--no-warnings",
-    "--write-info-json",
-    "--concurrent-fragments",
-    "4",
-    "--max-filesize",
-    "80M",
-    "-o",
-    path.join(dir, "out.%(ext)s")
-  ];
-  if (!native) {
-    args.push("-x", "--audio-format", fmt.ytdlp, "--audio-quality", "0");
+      : "ba[ext=m4a]/ba/b";
   }
-  if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
-  if (sabr) args.push("--extractor-args", SABR_EXTRACTOR_ARGS);
-  else if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
-  args.push(target);
-  return args;
+  return sabr
+    ? "bestaudio[protocol=sabr][ext=m4a]/bestaudio[protocol=sabr]/bestaudio/best"
+    : "bestaudio/best";
 }
 
 function mimeForExt(ext) {
@@ -330,9 +485,9 @@ const YT_CLIENTS = [
   "android_music"
 ];
 
-async function downloadYouTube(fmt, baseDir, target) {
-  const started = Date.now();
-  const budgetMs = 38000;
+async function downloadYouTube(fmt, baseDir, target, startedAt = Date.now()) {
+  const started = startedAt;
+  const budgetMs = CONVERT_BUDGET_MS;
   const native = fmt.ext === "m4a";
   let lastErr = null;
   let sawBotCheck = false;
@@ -357,10 +512,33 @@ async function downloadYouTube(fmt, baseDir, target) {
     await mkdir(dir, { recursive: true });
 
     try {
-      await run("yt-dlp", ytdlpArgs(fmt, dir, target, client, { sabr }), Math.min(STEP_TIMEOUT_MS, remaining));
-      const out = native ? await findAnyAudio(dir) : await findOutput(dir, fmt.ext);
+      const res = await bridgeRequest(
+        {
+          op: "download",
+          target,
+          dir,
+          format: formatSelector(fmt, sabr),
+          sabr,
+          client: sabr ? "" : client,
+          audioFormat: native ? "" : fmt.ytdlp,
+          cookiesFile: COOKIES_FILE || ""
+        },
+        Math.min(STEP_TIMEOUT_MS, remaining)
+      );
+
+      if (!res.ok) {
+        const msg = String(res.error || "no file").replace(/\s+/g, " ").slice(0, 140);
+        failures.push(`${label}: ${msg}`);
+        lastErr = new Error(msg);
+        if (/confirm you.{0,3}re not a bot|sign in to confirm/i.test(msg)) sawBotCheck = true;
+        continue;
+      }
+
+      const out = native
+        ? res.file || (await findAnyAudio(dir))
+        : res.file || (await findOutput(dir, fmt.ext));
       if (out) {
-        return { output: out, dir, client: label, ext: path.extname(out).slice(1) };
+        return { output: out, dir, client: label, ext: res.ext || path.extname(out).slice(1) };
       }
       failures.push(`${label}: no file`);
     } catch (err) {
@@ -395,6 +573,7 @@ async function convert(body) {
   const fmt = FORMATS[body.format];
   if (!fmt) throw Object.assign(new Error("Unsupported format"), { status: 400 });
 
+  const started = Date.now();
   const dir = await mkdtemp(path.join(tmpdir(), "melka-convert-"));
   try {
     let output = null;
@@ -412,7 +591,7 @@ async function convert(body) {
         const picked = await pickYouTubeTarget(query, wantTitle, wantArtist).catch(() => null);
         if (picked) target = picked;
       }
-      const result = await downloadYouTube(fmt, dir, target);
+      const result = await downloadYouTube(fmt, dir, target, started);
       output = result.output;
       metaDir = result.dir;
       usedClient = result.client;
@@ -438,7 +617,7 @@ async function convert(body) {
         output = path.join(dir, `out.${fmt.ext}`);
         await run("ffmpeg", ["-y", "-i", input, ...fmt.ffmpeg, output], STEP_TIMEOUT_MS);
       } else {
-        const result = await downloadYouTube(fmt, dir, url);
+        const result = await downloadYouTube(fmt, dir, url, started);
         output = result.output;
         metaDir = result.dir;
         usedClient = result.client;
@@ -515,7 +694,7 @@ async function potLogTail() {
 async function ytdlpVersion() {
   if (YTDLP_VERSION) return YTDLP_VERSION;
   try {
-    YTDLP_VERSION = String(await runCapture("yt-dlp", ["--version"], 10000)).trim();
+    YTDLP_VERSION = String(await runCapture("yt-dlp", ["--version"], 20000)).trim();
   } catch {
     YTDLP_VERSION = "";
   }
@@ -532,7 +711,7 @@ async function potPluginInstalled() {
         "-c",
         "import importlib.util as u;print(int(u.find_spec('yt_dlp_plugins.extractor.getpot_bgutil_http') is not None))"
       ],
-      10000
+      20000
     );
     POT_PLUGIN = String(out).trim() === "1";
   } catch {
@@ -551,7 +730,7 @@ async function sabrInstalled() {
         "-c",
         "import importlib.util as u;print(int(u.find_spec('yt_dlp.downloader.sabr') is not None), int(u.find_spec('protobug') is not None))"
       ],
-      10000
+      20000
     );
     const [downloader, protobug] = String(out).trim().split(/\s+/);
     SABR_BUILD = { downloader: downloader === "1", protobug: protobug === "1" };
@@ -572,7 +751,6 @@ async function handleRequest(req, res) {
     // wait on a subprocess, the token provider, or the cookie file: a slow
     // first response makes the whole deploy time out even though the app is up.
     const pot = POT_CACHE;
-    const sabr = SABR_BUILD || { downloader: false, protobug: false };
     sendJson(res, 200, {
       ok: true,
       build: BUILD,
@@ -581,18 +759,46 @@ async function handleRequest(req, res) {
       pot: pot.ok,
       potVersion: pot.version,
       potInstalled: existsSync(POT_ENTRY),
-      potPlugin: POT_PLUGIN === true,
-      sabr: sabr.downloader,
-      protobug: sabr.protobug,
+      potPlugin: bridge.potPlugin || POT_PLUGIN === true,
+      sabr: bridge.sabr,
+      protobug: bridge.protobug,
+      bridge: bridge.ready ? "ready" : bridge.starting ? "starting" : bridge.error ? "error" : "down",
+      bridgeVersion: bridge.version,
+      bridgeImportMs: bridge.importMs,
+      bridgeError: bridge.error || undefined,
+      bridgeLog: bridge.ready ? undefined : bridge.lastOutput.slice(-600) || undefined,
       potError: pot.ok ? undefined : pot.error,
-      ytdlp: YTDLP_VERSION,
+      ytdlp: bridge.version || YTDLP_VERSION,
       clients: YT_CLIENTS
     });
-    // Warm the caches for the next request without blocking this one.
+    // Only the cheap token-provider ping runs in the background. Do not spawn
+    // extra Python here: it would compete with the worker's slow first import.
     potStatus().catch(() => {});
-    sabrInstalled().catch(() => {});
-    potPluginInstalled().catch(() => {});
-    ytdlpVersion().catch(() => {});
+    return;
+  }
+
+  if (req.method === "GET" && req.url?.startsWith("/probe")) {
+    if (SECRET && req.headers["x-convert-key"] !== SECRET) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+    const timed = async (label, cmd, args, timeoutMs = 60000) => {
+      const t0 = Date.now();
+      const r = await runCaptureAll(cmd, args, timeoutMs);
+      return { label, ms: Date.now() - t0, code: r.code, out: r.out.slice(-4000) };
+    };
+    const runs = await Promise.all([
+      timed("python import yt_dlp", "python3", ["-c", "import yt_dlp; print(yt_dlp.version.__version__)"]),
+      timed("python import youtube", "python3", ["-c", "import yt_dlp.extractor.youtube; print('youtube ok')"]),
+      timed("yt-dlp --version", "yt-dlp", ["--version"]),
+      timed("yt-dlp --version --no-plugin-dirs", "yt-dlp", ["--version", "--no-plugin-dirs"]),
+      timed("which", "sh", ["-c", "which yt-dlp; head -1 $(which yt-dlp); python3 --version"], 15000),
+      timed("pycache", "python3", [
+        "-c",
+        "import yt_dlp,os; p=os.path.dirname(yt_dlp.__file__); print(p); print(os.path.isdir(os.path.join(p,'__pycache__'))); print(len(os.listdir(os.path.join(p,'__pycache__'))) if os.path.isdir(os.path.join(p,'__pycache__')) else 0)"
+      ])
+    ]);
+    sendJson(res, 200, { build: BUILD, potLog: await potLogTail(), runs });
     return;
   }
 
@@ -781,6 +987,9 @@ async function initCookies() {
 // Start listening before touching the secret file: a slow or unavailable
 // mount must not delay the deploy health check. Conversions await this
 // promise, so they still get the writable cookie copy.
+// Kick off the slow yt-dlp import immediately; the first conversion can wait
+// for it, and Render's health check already answers from cache.
+startBridge();
 cookiesReady = initCookies().catch(err => {
   console.error("Failed to prepare cookies:", err?.message || String(err));
 });
