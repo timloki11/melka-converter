@@ -19,6 +19,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 
@@ -148,6 +150,60 @@ def do_probe(req):
     }
 
 
+def ffmpeg_bin():
+    return os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
+
+
+def build_transcode_cmd(src, dest, fmt, quality="192", compression="9"):
+    """ffmpeg args that re-encode `src` into `dest`.
+
+    For MP3 we ask for CBR (`-b:a Nk`) plus LAME's fastest algorithmic
+    quality (`-compression_level 9`).  The old default was VBR "best"
+    (-q:a 0, ~245 kbps), which is both bigger and roughly 3x more work on
+    Render's 0.1 CPU.
+    """
+    cmd = [
+        ffmpeg_bin(), "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-i", src, "-vn", "-map", "0:a:0",
+    ]
+    fmt = (fmt or "").lower()
+    if fmt == "mp3":
+        cmd += ["-c:a", "libmp3lame", "-b:a", f"{quality}k"]
+        if str(compression):
+            cmd += ["-compression_level", str(compression)]
+        cmd += ["-id3v2_version", "3"]
+    elif fmt == "m4a":
+        cmd += ["-c:a", "aac", "-b:a", f"{quality}k", "-movflags", "+faststart"]
+    elif fmt in ("ogg", "oga"):
+        cmd += ["-c:a", "libvorbis", "-q:a", "6"]
+    elif fmt == "opus":
+        cmd += ["-c:a", "libopus", "-b:a", f"{quality}k"]
+    elif fmt == "wav":
+        cmd += ["-c:a", "pcm_s16le"]
+    else:
+        raise ValueError(f"unsupported audio format: {fmt}")
+    cmd.append(dest)
+    return cmd
+
+
+def transcode_audio(src, dest, fmt, quality="128", compression="9"):
+    cmd = build_transcode_cmd(src, dest, fmt, quality, compression)
+    started = time.time()
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    ms = int((time.time() - started) * 1000)
+    if proc.returncode != 0 or not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+        tail = (proc.stderr or "").strip().splitlines()[-3:]
+        raise RuntimeError(f"transcode failed ({ms} ms): {' / '.join(tail)[:300]}")
+    log(f"transcoded {os.path.basename(src)} -> {os.path.basename(dest)} in {ms} ms")
+    return ms
+
+
 def do_download(req):
     opts = base_opts(req)
     opts.update({
@@ -160,13 +216,6 @@ def do_download(req):
         "fragment_retries": 3,
         "socket_timeout": 20,
     })
-    audio_format = req.get("audioFormat") or ""
-    if audio_format:
-        opts["postprocessors"] = [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": audio_format,
-            "preferredquality": "0",
-        }]
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([req["target"]])
@@ -174,11 +223,29 @@ def do_download(req):
     output = find_output(req["dir"])
     if not output:
         return {"ok": False, "error": "yt-dlp produced no output file"}
-    return {
-        "ok": True,
-        "file": output,
-        "ext": os.path.splitext(output)[1].lstrip(".").lower(),
-    }
+
+    # The download is always a native container (m4a/webm); the requested
+    # output format is produced here so the ffmpeg call line is fully ours.
+    audio_format = (req.get("audioFormat") or "").lower()
+    result = {"ok": True, "file": output, "ext": os.path.splitext(output)[1].lstrip(".").lower()}
+    if audio_format and result["ext"] != audio_format:
+        dest = os.path.join(req["dir"], "out." + audio_format)
+        result["transcodeMs"] = transcode_audio(
+            output,
+            dest,
+            audio_format,
+            str(req.get("audioQuality") or "192"),
+            str(req.get("mp3Compression") or "9"),
+        )
+        result["sourceBytes"] = os.path.getsize(output)
+        try:
+            os.remove(output)
+        except OSError:
+            pass
+        result["file"] = dest
+        result["ext"] = audio_format
+        result["bytes"] = os.path.getsize(dest)
+    return result
 
 
 def main():

@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const BUILD = "v19-deliver-2026-12-11";
+const BUILD = "v20-fastmp3-2026-12-12";
 const POT_URL = process.env.POT_URL || "http://127.0.0.1:4416";
 const POT_ENTRY = process.env.POT_ENTRY || "/opt/bgutil/server/build/main.js";
 const POT_LOG = process.env.POT_LOG || "/tmp/pot.log";
@@ -25,6 +25,12 @@ const STEP_TIMEOUT_MS = Number(process.env.CONVERT_TIMEOUT_MS || 38000);
 // Whole-request budget (search + download). The Worker gives up at 45s, so we
 // must answer before that even when the first client is slow.
 const CONVERT_BUDGET_MS = Number(process.env.CONVERT_BUDGET_MS || 40000);
+// MP3 post-processing knobs. CBR (so LAME never runs the slow VBR search)
+// plus LAME's fastest algorithmic quality is ~3x quicker than the old VBR-best
+// default on Render's 0.1 CPU. 192k costs the same time as 128k here and keeps
+// the music closer to the 129k AAC source.
+const MP3_QUALITY = String(process.env.MP3_QUALITY || "192");
+const MP3_COMPRESSION = String(process.env.MP3_COMPRESSION || "9");
 
 // The SABR build of yt-dlp imports a large protobuf module tree on every Python
 // start (13s cold / 3.6s warm even on a fast CPU). On Render's 0.1 CPU a fresh
@@ -536,6 +542,8 @@ async function downloadYouTube(
           client: sabr ? "" : client,
           extractorArgs: extractorArgsFor(sabr ? "" : client, sabr),
           audioFormat: native ? "" : fmt.ytdlp,
+          audioQuality: MP3_QUALITY,
+          mp3Compression: MP3_COMPRESSION,
           cookiesFile: COOKIES_FILE || ""
         },
         Math.min(stepTimeoutMs, remaining)
@@ -543,6 +551,9 @@ async function downloadYouTube(
 
       if (!res.ok) {
         const msg = String(res.error || "no file").replace(/\s+/g, " ").slice(0, 140);
+        // A failed ffmpeg pass will fail the same way for every client, and the
+        // audio has already been downloaded, so don't burn the budget retrying.
+        if (/^transcode failed/i.test(msg)) throw Object.assign(new Error(msg), { status: 502 });
         failures.push(`${label}: ${msg}`);
         lastErr = new Error(msg);
         if (/confirm you.{0,3}re not a bot|sign in to confirm/i.test(msg)) sawBotCheck = true;
@@ -670,8 +681,8 @@ async function convert(body, budgetMs = CONVERT_BUDGET_MS, stepTimeoutMs = STEP_
 // ---------------------------------------------------------------------------
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || "";
-const JOB_BUDGET_MS = Number(process.env.JOB_BUDGET_MS || 600000);
-const JOB_STEP_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MS || 300000);
+const JOB_BUDGET_MS = Number(process.env.JOB_BUDGET_MS || 900000);
+const JOB_STEP_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MS || 480000);
 const TG_FILE_TTL_MS = 12 * 60 * 60 * 1000;
 
 let jobSeq = 0;
@@ -679,6 +690,7 @@ const jobQueue = [];
 const jobs = new Map();
 const tgFileCache = new Map();
 let jobRunning = false;
+let lastJob = null;
 
 function escapeHtml(text) {
   return String(text || "")
@@ -784,10 +796,13 @@ async function runJob(job) {
     if (!tgCacheGet(tgCacheKey(job.body))) {
       await sendJobMessage(
         job,
-        `🎧 <b>Preparing your song…</b>\n<i>This can take 1–3 minutes. I'll send the audio here as soon as it's ready.</i>`
+        `🎧 <b>Preparing your song…</b>\n<i>MP3 is encoded on a small CPU, so this can take a few minutes. I'll post the audio here as soon as it's ready.</i>`
       );
     }
     const out = await convert(job.body, JOB_BUDGET_MS, JOB_STEP_TIMEOUT_MS);
+    job.ext = out.ext;
+    job.bytes = out.data.length;
+    job.client = out.client || "";
     const fileId = await deliverTelegram(job, out.data, out.ext, out.mime, out);
     if (fileId) tgFileCache.set(tgCacheKey(job.body), { fileId, at: Date.now() });
     job.status = "done";
@@ -799,6 +814,8 @@ async function runJob(job) {
       job,
       `⚠️ <b>Song download failed</b>\n<code>${escapeHtml(job.error)}</code>`
     );
+  } finally {
+    job.ms = Date.now() - (job.startedAt || job.createdAt);
   }
 }
 
@@ -809,7 +826,9 @@ async function pumpJobs() {
     while (jobQueue.length) {
       const job = jobQueue.shift();
       job.status = "running";
+      job.startedAt = Date.now();
       await runJob(job);
+      lastJob = job;
     }
   } finally {
     jobRunning = false;
@@ -960,7 +979,20 @@ async function handleRequest(req, res) {
       potError: pot.ok ? undefined : pot.error,
       ytdlp: bridge.version || YTDLP_VERSION,
       deliver: TELEGRAM_TOKEN ? "ready" : "missing",
+      mp3: { quality: MP3_QUALITY, compression: MP3_COMPRESSION },
+      budgets: { convert: CONVERT_BUDGET_MS, job: JOB_BUDGET_MS, step: JOB_STEP_TIMEOUT_MS },
       jobs: jobQueue.length + (jobRunning ? 1 : 0),
+      lastJob: lastJob
+        ? {
+            id: lastJob.id,
+            status: lastJob.status,
+            ms: lastJob.ms,
+            ext: lastJob.ext || undefined,
+            bytes: lastJob.bytes,
+            client: lastJob.client || undefined,
+            error: lastJob.error || undefined
+          }
+        : undefined,
       clients: YT_CLIENTS
     });
     // Only the cheap token-provider ping runs in the background. Do not spawn
@@ -1023,7 +1055,9 @@ async function handleRequest(req, res) {
           Object.assign(payload, {
             dir,
             format: formatSelector(fmt, sabr),
-            audioFormat: "",
+            audioFormat: fmt.ext === "m4a" ? "" : fmt.ytdlp,
+            audioQuality: MP3_QUALITY,
+            mp3Compression: MP3_COMPRESSION,
             client: sabr ? "" : client
           });
         }
@@ -1174,6 +1208,10 @@ async function handleRequest(req, res) {
       status: job.status,
       error: job.error || undefined,
       ageMs: Date.now() - job.createdAt,
+      ms: job.ms,
+      ext: job.ext || undefined,
+      bytes: job.bytes,
+      client: job.client || undefined,
       queued: jobQueue.length,
       running: jobRunning
     });

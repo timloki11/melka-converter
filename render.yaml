@@ -14,6 +14,10 @@ services:
       - key: CONVERT_TIMEOUT_MS
         value: "38000"
       - key: JOB_TIMEOUT_MS
-        value: "300000"
+        value: "480000"
       - key: JOB_BUDGET_MS
-        value: "600000"
+        value: "900000"
+      - key: MP3_QUALITY
+        value: "192"
+      - key: MP3_COMPRESSION
+        value: "9"
